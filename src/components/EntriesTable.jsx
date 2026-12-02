@@ -187,6 +187,7 @@ export default function EntriesTable({
           machines,
           plants,
           locations,
+          shifts,
           reasonCodes,
           filterInfo: scopeLabel,
           viewerRole,
@@ -213,6 +214,7 @@ export default function EntriesTable({
       master,
       machines,
       plants,
+      shifts,
       reasonCodes,
       viewerRole,
     });
@@ -627,6 +629,7 @@ export default function EntriesTable({
           machines={machines}
           plants={plants}
           locations={locations}
+          shifts={shifts}
           reasonCodes={reasonCodes}
           viewerRole={viewerRole}
           defaultPlantId={filterPlant !== "all" ? filterPlant : plants.length === 1 ? plants[0].plant_id : "all"}

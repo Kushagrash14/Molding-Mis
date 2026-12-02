@@ -11,6 +11,7 @@ export default function ExcelExportModal({
   machines = [],
   plants = [],
   locations = [],
+  shifts = [],
   reasonCodes = [],
   viewerRole = "admin",
   defaultPlantId = "all",
@@ -135,6 +136,7 @@ export default function ExcelExportModal({
             machines,
             plants,
             locations,
+            shifts,
             reasonCodes,
             filterInfo: scopeLabel,
             viewerRole,
@@ -145,6 +147,7 @@ export default function ExcelExportModal({
             master,
             machines,
             plants,
+            shifts,
             reasonCodes,
             viewerRole,
           });
