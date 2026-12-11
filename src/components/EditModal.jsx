@@ -125,7 +125,7 @@ export default function EditModal({
       last_edited_by: currentUser.id,
       last_edited_at: new Date().toISOString(),
     };
-    onSave(entry, updated);
+    onSave(entry, { ...updated, expected_updated_at: entry.updated_at || null });
   }
 
   const rejectionReasons = reasonCodes.filter((r) => r.category === "rejection");

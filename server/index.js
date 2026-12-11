@@ -291,14 +291,19 @@ app.put("/api/entries/:id", requireAuth, limitWrites, (req, res) => {
     const existing = cloudStorage.getEntries().find((e) => e.entry_id === req.params.id);
     if (!existing) return res.status(404).json({ success: false, error: "Entry not found." });
     assertPlant(req.user, existing.plant_id);
-    const entry = { ...existing, ...req.body, entry_id: req.params.id, plant_id: existing.plant_id };
+    const { auditEntry, ...updates } = req.body || {};
+    const entry = { ...existing, ...updates, entry_id: req.params.id, plant_id: existing.plant_id };
+    if ("expected_updated_at" in updates && (updates.expected_updated_at ?? null) !== (existing.updated_at ?? null)) {
+      return res.status(409).json({ success: false, error: "This entry changed after it was opened. The latest saved data has been kept. Reload it and reapply your changes." });
+    }
+    delete entry.expected_updated_at;
     entry.entered_by = existing.entered_by;
     entry.entered_by_name = existing.entered_by_name;
     assertCanWriteEntry(req.user, entry);
     delete entry.save_request_id;
     delete entry.auditEntry;
-    const audit = req.user.role === "admin" && req.body?.auditEntry ? {
-      ...req.body.auditEntry,
+    const audit = req.user.role === "admin" && auditEntry ? {
+      ...auditEntry,
       changed_by: req.user.id,
       changed_by_name: req.user.name,
     } : null;

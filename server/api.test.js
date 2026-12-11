@@ -69,4 +69,15 @@ test("a confirmed operator batch survives a server restart and appears on the se
   assert.equal(shift.entries.length, 1);
   assert.equal(shift.entries[0].ok_prod, 312);
   assert.equal((await read("2026-10-02")).entries.length, 0);
+  const current = shift.entries[0];
+  const edit = (quantity, expected) => fetch(api.url + "/api/entries/" + current.entry_id, {
+    method: "PUT", headers, body: JSON.stringify({ ...current, ok_prod: quantity, expected_updated_at: expected })
+  });
+  const savedEdit = await edit(400, current.updated_at);
+  assert.equal(savedEdit.status, 200);
+  const conflict = await edit(500, current.updated_at);
+  assert.equal(conflict.status, 409);
+  const afterConflict = await read(row.shift_date);
+  assert.equal(afterConflict.entries[0].ok_prod, 400);
+
 });

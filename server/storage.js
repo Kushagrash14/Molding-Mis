@@ -442,12 +442,17 @@ export const cloudStorage = {
     const cleanUsername = (userData.username || cleanEmail.split("@")[0] || `user_${Date.now()}`).trim();
     const cleanEmpCode = (userData.employee_code || "").trim();
 
-    const existingIndex = s.users.findIndex(
-      (u) =>
-        u.id === userData.id ||
-        (cleanEmail && u.email?.toLowerCase() === cleanEmail) ||
-        (cleanEmpCode && u.employee_code?.toLowerCase() === cleanEmpCode.toLowerCase())
+    const existingIndex = s.users.findIndex(u => u.id === userData.id);
+    const identityConflict = s.users.find(u =>
+      u.id !== userData.id &&
+      ((cleanEmail && u.email?.toLowerCase() === cleanEmail) ||
+        (cleanEmpCode && u.employee_code?.toLowerCase() === cleanEmpCode.toLowerCase()))
     );
+    if (identityConflict) {
+      const error = new Error("Email or employee code is already assigned to another user.");
+      error.status = 409;
+      throw error;
+    }
 
     const isAll =
       userData.scope_type === "all" ||

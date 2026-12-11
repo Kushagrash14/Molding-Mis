@@ -22,6 +22,14 @@ test("confirmed rows survive reload, conflicts and failed batch writes", async t
   const { cloudStorage: reopened } = await import("./storage.js?restart");
   assert.equal(reopened.getEntries()[0].ok_prod, 30);
   assert.equal(reopened.getBootstrap().master.find(p => p.sap_code === product.sap_code && p.plant_id === product.plant_id).part_no, "persisted-admin-correction");
+  const user1 = reopened.saveUser({ id: "operator-1", username: "operator1", email: "one@example.invalid", employee_code: "EMP-1", name: "Operator One", assigned_plant_ids: ["1040"] });
+  reopened.saveUser({ id: "operator-2", username: "operator2", email: "two@example.invalid", employee_code: "EMP-2", name: "Operator Two", assigned_plant_ids: ["1040"] });
+  assert.equal(reopened.getUsers().filter(u => u.id.startsWith("operator-")).length, 2);
+  reopened.saveUser({ id: user1.id, username: user1.username, email: user1.email, employee_code: user1.employee_code, name: "Operator One Edited", assigned_plant_ids: ["1040"] });
+  assert.equal(reopened.getUsers().filter(u => u.id.startsWith("operator-")).length, 2);
+  assert.equal(reopened.getUsers().find(u => u.id === user1.id).name, "Operator One Edited");
+  assert.throws(() => reopened.saveUser({ id: "operator-3", username: "operator3", email: user1.email, employee_code: "EMP-3", name: "Collision", assigned_plant_ids: ["1040"] }), { status: 409 });
+  assert.equal(reopened.getUsers().length, 4);
   const retried = reopened.saveEntry({ ...latest, entry_id: "new-id", expected_updated_at: latest.updated_at });
   assert.equal(retried.entry_id, first.entry_id);
   assert.equal(reopened.getEntries().length, 1);
