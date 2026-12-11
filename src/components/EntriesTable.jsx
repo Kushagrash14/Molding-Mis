@@ -1,7 +1,6 @@
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { computeMetrics, pct, inr, isEntryPastTwelveHours } from "../lib/calculations.js";
 import { grantCovers } from "../lib/accessGrants.js";
-import { exportProductionToExcel, exportProductionToCSV } from "../lib/excelExport.js";
 import Pill from "./Pill.jsx";
 import ExcelExportModal from "./ExcelExportModal.jsx";
 
@@ -21,19 +20,25 @@ export default function EntriesTable({
   accessGrants = [],
   viewerId,
   serverPaging = false,
+  defaultDate = "",
+  dataRevision,
 }) {
   const [searchTerm, setSearchTerm] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filterPlant, setFilterPlant] = useState("all");
   const [exporting, setExporting] = useState(false);
-  const [exportSuccess, setExportSuccess] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [date, setDate] = useState(defaultDate);
+  useEffect(() => setDate(defaultDate), [defaultDate]);
+  const [pageOffset, setPageOffset] = useState(0);
+  const [exportRows, setExportRows] = useState([]);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [pagedRows, setPagedRows] = useState([]);
   const [serverTotal, setServerTotal] = useState(0);
   const [loadingPage, setLoadingPage] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const pageRequest = useRef(null);
   const fetchSeqRef = useRef(0);
 
   const tableScrollRef = useRef(null);
@@ -52,6 +57,9 @@ export default function EntriesTable({
 
   const fetchPaged = useCallback(
     async (offset, { append } = { append: false }) => {
+      pageRequest.current?.abort();
+      const controller = new AbortController();
+      pageRequest.current = controller;
       const seq = ++fetchSeqRef.current;
       if (append) setLoadingMore(true);
       else setLoadingPage(true);
@@ -61,21 +69,23 @@ export default function EntriesTable({
           limit: String(PAGE_SIZE),
           offset: String(offset),
         });
+        if (date) { params.set("from", date); params.set("to", date); }
         if (filterPlant !== "all") params.set("plant_id", filterPlant);
         if (debouncedSearch) params.set("q", debouncedSearch);
         if (scopeToUser) params.set("entered_by", String(scopeToUser));
 
-        const res = await fetch(`/api/entries?${params.toString()}`);
+        const res = await fetch(`/api/entries?${params.toString()}`, { signal: controller.signal });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.success === false) {
           throw new Error(data.error || "Failed to load entries.");
         }
-        if (seq !== fetchSeqRef.current) return;
+        if (controller.signal.aborted || seq !== fetchSeqRef.current) return;
         const page = Array.isArray(data.entries) ? data.entries : [];
         setServerTotal(Number(data.total) || page.length);
-        setPagedRows((prev) => (append ? [...prev, ...page] : page));
+        setPagedRows(page);
+        setPageOffset(offset);
       } catch (err) {
-        if (seq !== fetchSeqRef.current) return;
+        if (controller.signal.aborted || seq !== fetchSeqRef.current) return;
         setLoadError(err.message || "Failed to load entries.");
         if (!append) {
           setPagedRows([]);
@@ -88,36 +98,25 @@ export default function EntriesTable({
         }
       }
     },
-    [filterPlant, debouncedSearch, scopeToUser]
+    [filterPlant, debouncedSearch, scopeToUser, date]
   );
 
   useEffect(() => {
     if (!serverPaging) return undefined;
     fetchPaged(0, { append: false });
-    return undefined;
+    return () => { fetchSeqRef.current++; pageRequest.current?.abort(); };
   }, [serverPaging, fetchPaged]);
 
-  // Keep visible server rows in sync after local edit/save in App
+  const previousRevision = useRef(dataRevision);
   useEffect(() => {
-    if (!serverPaging || !Array.isArray(entries) || entries.length === 0) return;
-    const byId = new Map(entries.map((e) => [e.entry_id, e]));
-    setPagedRows((prev) => {
-      let changed = false;
-      const next = prev.map((row) => {
-        const fresh = byId.get(row.entry_id);
-        if (fresh && fresh !== row) {
-          changed = true;
-          return fresh;
-        }
-        return row;
-      });
-      return changed ? next : prev;
-    });
-  }, [entries, serverPaging]);
+    if (serverPaging && previousRevision.current != null && previousRevision.current !== dataRevision) fetchPaged(pageOffset);
+    previousRevision.current = dataRevision;
+  }, [serverPaging, dataRevision, fetchPaged, pageOffset]);
 
-  const list = scopeToUser ? entries.filter((e) => e.entered_by === scopeToUser) : entries;
+  const list = !serverPaging && scopeToUser ? entries.filter((e) => e.entered_by === scopeToUser) : entries;
 
   const filtered = useMemo(() => {
+    if (serverPaging) return [];
     return list.filter((e) => {
       if (filterPlant !== "all" && e.plant_id !== filterPlant) return false;
       if (!searchTerm.trim()) return true;
@@ -151,7 +150,7 @@ export default function EntriesTable({
         matchesRuns
       );
     });
-  }, [list, searchTerm, filterPlant, machines, plants]);
+  }, [serverPaging, list, searchTerm, filterPlant, machines, plants]);
 
   const sorted = useMemo(() => {
     return [...filtered].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
@@ -161,63 +160,24 @@ export default function EntriesTable({
   const visibleRows = serverPaging ? pagedRows : sorted.slice(0, visibleCount);
   const totalMatches = serverPaging ? serverTotal : sorted.length;
   const showingCount = serverPaging
-    ? pagedRows.length
+    ? pageOffset + pagedRows.length
     : Math.min(visibleCount, totalMatches);
   const hasMore = showingCount < totalMatches;
 
-  function handleExportExcel() {
-    if (sorted.length === 0) {
-      alert("No data available in current table view to export.");
-      return;
-    }
+  async function openExport() {
     setExporting(true);
-    setTimeout(() => {
-      try {
-        const pObj = plants.find((p) => p.plant_id === filterPlant);
-        const scopeLabel =
-          filterPlant !== "all"
-            ? `${pObj?.name || filterPlant}`
-            : searchTerm
-            ? `Filtered_Search`
-            : "All_Plants";
-
-        exportProductionToExcel({
-          entries: sorted,
-          master,
-          machines,
-          plants,
-          locations,
-          shifts,
-          reasonCodes,
-          filterInfo: scopeLabel,
-          viewerRole,
-        });
-
-        setExportSuccess(true);
-        setTimeout(() => setExportSuccess(false), 3500);
-      } catch (err) {
-        console.error("Failed to export Excel:", err);
-        alert("Export failed: " + err.message);
-      } finally {
-        setExporting(false);
-      }
-    }, 150);
-  }
-
-  function handleExportCSV() {
-    if (sorted.length === 0) {
-      alert("No data available in current table view to export.");
-      return;
-    }
-    exportProductionToCSV({
-      entries: sorted,
-      master,
-      machines,
-      plants,
-      shifts,
-      reasonCodes,
-      viewerRole,
-    });
+    try {
+      const params = new URLSearchParams({ export: "1" });
+      if (filterPlant !== "all") params.set("plant_id", filterPlant);
+      if (scopeToUser) params.set("entered_by", scopeToUser);
+      if (debouncedSearch) params.set("q", debouncedSearch);
+      if (date) { params.set("from", date); params.set("to", date); }
+      const res = await fetch("/api/entries?" + params);
+      if (!res.ok) throw new Error("Could not load export.");
+      setExportRows((await res.json()).entries);
+      setShowExportModal(true);
+    } catch (err) { alert(err.message); }
+    finally { setExporting(false); }
   }
 
   return (
@@ -234,6 +194,7 @@ export default function EntriesTable({
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+          <label>Shift date <input type="date" value={date} onChange={e => setDate(e.target.value)} /></label>
           {/* Plant filter */}
           {plants.length === 1 ? (
             <div
@@ -296,29 +257,11 @@ export default function EntriesTable({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-          {exportSuccess && (
-            <span
-              style={{
-                fontSize: "12px",
-                color: "#15803d",
-                fontWeight: 700,
-                background: "#dcfce7",
-                padding: "6px 10px",
-                borderRadius: "6px",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "4px",
-              }}
-            >
-              ✓ Excel Downloaded!
-            </span>
-          )}
-
           <button
             type="button"
             className="btn-excel-export"
-            onClick={() => setShowExportModal(true)}
-            disabled={list.length === 0}
+            onClick={openExport}
+            disabled={exporting || !totalMatches}
             title="Export tailored Microsoft Excel (.xlsx) workbook with plant and date filters"
           >
             <span style={{ fontSize: "14px" }}>📊</span>
@@ -328,8 +271,8 @@ export default function EntriesTable({
           <button
             type="button"
             className="btn-csv-export"
-            onClick={() => setShowExportModal(true)}
-            disabled={list.length === 0}
+            onClick={openExport}
+            disabled={exporting || !totalMatches}
             title="Export Comma-Separated Values (.csv) with plant and date filters"
           >
             📄 CSV
@@ -570,7 +513,7 @@ export default function EntriesTable({
               ? "Fetching from server…"
               : (
                 <>
-                  Showing <strong>{showingCount}</strong> of <strong>{totalMatches}</strong> entries
+                  Showing <strong>{serverPaging && pagedRows.length ? (pageOffset + 1) + " to " : ""}{showingCount}</strong> of <strong>{totalMatches}</strong> entries
                   {serverPaging ? " · server page" : ""}
                   {hasMore ? ` · next +${Math.min(PAGE_SIZE, totalMatches - showingCount)}` : ""}
                 </>
@@ -584,7 +527,7 @@ export default function EntriesTable({
                 disabled={loadingMore || loadingPage}
                 onClick={() => {
                   if (serverPaging) {
-                    fetchPaged(pagedRows.length, { append: true });
+                    fetchPaged(pageOffset + PAGE_SIZE, { append: true });
                   } else {
                     setVisibleCount((n) => Math.min(n + PAGE_SIZE, totalMatches));
                   }
@@ -592,14 +535,14 @@ export default function EntriesTable({
               >
                 {loadingMore
                   ? "Loading…"
-                  : `Load more (${Math.min(PAGE_SIZE, totalMatches - showingCount)})`}
+                  : `Next page (${Math.min(PAGE_SIZE, totalMatches - showingCount)})`}
               </button>
             ) : (
               <button type="button" className="pagination-btn" disabled>
                 {totalMatches > 0 ? "All loaded" : "—"}
               </button>
             )}
-            {showingCount > PAGE_SIZE && (
+            {(serverPaging ? pageOffset > 0 : showingCount > PAGE_SIZE) && (
               <button
                 type="button"
                 className="pagination-btn"
@@ -607,13 +550,13 @@ export default function EntriesTable({
                 onClick={() => {
                   if (tableScrollRef.current) tableScrollRef.current.scrollTop = 0;
                   if (serverPaging) {
-                    fetchPaged(0, { append: false });
+                    fetchPaged(Math.max(0, pageOffset - PAGE_SIZE));
                   } else {
                     setVisibleCount(PAGE_SIZE);
                   }
                 }}
               >
-                Show first 50
+                Previous page
               </button>
             )}
           </div>
@@ -624,7 +567,7 @@ export default function EntriesTable({
         <ExcelExportModal
           isOpen={true}
           onClose={() => setShowExportModal(false)}
-          entries={list}
+          entries={exportRows}
           master={master}
           machines={machines}
           plants={plants}

@@ -1,4 +1,5 @@
 import fs from "fs";
+import { randomUUID, createHash } from "node:crypto";
 import path from "path";
 import { fileURLToPath } from "url";
 import {
@@ -10,8 +11,13 @@ import {
   REASON_CODES,
   USERS,
 } from "../src/data/seedData.js";
-import { applyFamilyMoldsToMaster } from "../src/data/familyMolds.js";
+import { applyFamilyMoldsToMaster, FAMILY_MOLDS } from "../src/data/familyMolds.js";
 import { PLANT_MASTER_UPDATES } from "../src/data/plantMasterUpdates.js";
+
+// Apply each published seed revision once so restarts preserve subsequent admin edits.
+const masterSeedRevision = createHash("sha256")
+  .update(JSON.stringify([SEED_MASTER, PLANT_MASTER_UPDATES, FAMILY_MOLDS]))
+  .digest("hex");
 
 const MASTER_SYNC_FIELDS = [
   "part_no",
@@ -59,7 +65,7 @@ function applyMasterRows(master, rows) {
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.join(__dirname, "data");
+const DATA_DIR = process.env.OEE_DATA_DIR || path.join(__dirname, "data");
 const STORE_FILE = path.join(DATA_DIR, "cloud_store.json");
 
 if (!fs.existsSync(DATA_DIR)) {
@@ -68,6 +74,10 @@ if (!fs.existsSync(DATA_DIR)) {
 
 let store = null;
 let storeMtime = 0;
+let indexedEntries;
+let sortedEntries;
+let entriesByDay;
+
 
 const LEGACY_PLANT_IDS = {
   "PLANT-U01": "1040",
@@ -162,19 +172,20 @@ function loadStore() {
     try {
       const raw = fs.readFileSync(STORE_FILE, "utf-8");
       const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed?.entries)) throw new Error("Production store is missing its entries collection.");
       storeMtime = fs.statSync(STORE_FILE).mtimeMs;
       store = {
         ...getInitialStore(),
         ...parsed,
       };
+      let storeModified = false;
       // Ensure seed accounts exist
       for (const su of USERS) {
         if (!store.users.some((u) => u.id === su.id || u.email?.toLowerCase() === su.email?.toLowerCase())) {
           store.users.push(su);
+          storeModified = true;
         }
       }
-
-      let storeModified = false;
 
       // Ensure seed locations exist (e.g. LOC-NOI) and prune legacy locations (e.g. LOC-GN)
       if (!Array.isArray(store.locations)) {
@@ -231,51 +242,53 @@ function loadStore() {
         }
       }
 
-      // Ensure seed master products exist and sync updated part_wt
-      const existingMasterMap = new Map(
-        store.master.map((m) => [`${m.plant_id || "1040"}_${m.sap_code}`, m])
-      );
-      let newMasterAdded = 0;
-      let masterUpdated = 0;
-      for (const sm of SEED_MASTER) {
-        const key = `${sm.plant_id || "1040"}_${sm.sap_code}`;
-        const existing = existingMasterMap.get(key);
-        if (!existing) {
-          store.master.push(sm);
-          existingMasterMap.set(key, sm);
-          newMasterAdded++;
-        } else if (existing.part_wt === 1 && sm.part_wt && sm.part_wt !== 1) {
-          existing.part_wt = sm.part_wt;
-          if (sm.material_description && !existing.material_description) {
-            existing.material_description = sm.material_description;
+      if (store.master_seed_revision !== masterSeedRevision) {
+        // Ensure seed master products exist and sync updated part_wt
+        const existingMasterMap = new Map(
+          store.master.map((m) => [`${m.plant_id || "1040"}_${m.sap_code}`, m])
+        );
+        let newMasterAdded = 0;
+        let masterUpdated = 0;
+        for (const sm of SEED_MASTER) {
+          const key = `${sm.plant_id || "1040"}_${sm.sap_code}`;
+          const existing = existingMasterMap.get(key);
+          if (!existing) {
+            store.master.push(sm);
+            existingMasterMap.set(key, sm);
+            newMasterAdded++;
+          } else if (existing.part_wt === 1 && sm.part_wt && sm.part_wt !== 1) {
+            existing.part_wt = sm.part_wt;
+            if (sm.material_description && !existing.material_description) {
+              existing.material_description = sm.material_description;
+            }
+            masterUpdated++;
           }
-          masterUpdated++;
         }
-      }
-      if (newMasterAdded > 0 || masterUpdated > 0) {
-        console.log(`[CLOUD STORE] Synced ${newMasterAdded} new and ${masterUpdated} updated master products from seed data into cloud store.`);
+        if (newMasterAdded > 0 || masterUpdated > 0) {
+          console.log(`[CLOUD STORE] Synced ${newMasterAdded} new and ${masterUpdated} updated master products from seed data into cloud store.`);
+          storeModified = true;
+        }
+
+        const plantPatch = applyMasterRows(store.master, PLANT_MASTER_UPDATES);
+        if (plantPatch.added > 0 || plantPatch.updated > 0) {
+          console.log(`[CLOUD STORE] Master sheet: added ${plantPatch.added}, updated ${plantPatch.updated} (PGEL 1040, PGTL 2020, NGM 4010).`);
+          storeModified = true;
+        }
+
+
+        const familyUpdated = applyFamilyMoldsToMaster(store.master);
+        if (familyUpdated > 0) {
+          console.log(`[CLOUD STORE] Updated ${familyUpdated} master rows for 1+1 / 2+2 family molds.`);
+          storeModified = true;
+        }
+
+        store.master_seed_revision = masterSeedRevision;
         storeModified = true;
-      }
-
-      const plantPatch = applyMasterRows(store.master, PLANT_MASTER_UPDATES);
-      if (plantPatch.added > 0 || plantPatch.updated > 0) {
-        console.log(`[CLOUD STORE] Master sheet: added ${plantPatch.added}, updated ${plantPatch.updated} (PGEL 1040, PGTL 2020, NGM 4010).`);
-        storeModified = true;
-      }
-
-      if (storeModified) {
-        saveStore();
-      }
-
-      const familyUpdated = applyFamilyMoldsToMaster(store.master);
-      if (familyUpdated > 0) {
-        console.log(`[CLOUD STORE] Updated ${familyUpdated} master rows for 1+1 / 2+2 family molds.`);
-        saveStore();
       }
 
       if (!Array.isArray(store.accessRequests)) {
         store.accessRequests = [];
-        saveStore();
+        storeModified = true;
       }
 
       if (!store.autoEmailConfig || typeof store.autoEmailConfig !== "object") {
@@ -302,12 +315,17 @@ function loadStore() {
       return store;
     } catch (err) {
       console.error("[CLOUD STORE] Existing store could not be read. It was NOT replaced:", err.message);
-      if (store) return store;
+      store = null;
       throw err;
     }
   }
 
+  if (storeMtime || fs.existsSync(`${STORE_FILE}.bak`)) throw new Error("Production store missing. Restore it before accepting writes.");
   store = getInitialStore();
+  store.master = store.master.map(row => ({ ...row }));
+  applyMasterRows(store.master, PLANT_MASTER_UPDATES);
+  applyFamilyMoldsToMaster(store.master);
+  store.master_seed_revision = masterSeedRevision;
   saveStore();
   return store;
 }
@@ -315,21 +333,89 @@ function loadStore() {
 function saveStore() {
   if (!store) return;
   store.last_updated = new Date().toISOString();
+  const tempFile = `${STORE_FILE}.${randomUUID()}.tmp`;
+  const backupTemp = tempFile + ".bak";
   try {
-    if (fs.existsSync(STORE_FILE)) {
-      fs.copyFileSync(STORE_FILE, `${STORE_FILE}.bak`);
+    const fd = fs.openSync(tempFile, "wx");
+    try {
+      fs.writeFileSync(fd, JSON.stringify(store), "utf-8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
     }
-    const tempFile = `${STORE_FILE}.tmp_${Date.now()}`;
-    fs.writeFileSync(tempFile, JSON.stringify(store, null, 2), "utf-8");
+    if (fs.existsSync(STORE_FILE)) {
+      fs.copyFileSync(STORE_FILE, backupTemp, fs.constants.COPYFILE_FICLONE);
+      fs.renameSync(backupTemp, STORE_FILE + ".bak");
+    }
     fs.renameSync(tempFile, STORE_FILE);
+    if (process.platform !== "win32") {
+      const directory = fs.openSync(DATA_DIR, "r");
+      try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+    }
     storeMtime = fs.statSync(STORE_FILE).mtimeMs;
   } catch (err) {
+    store = null;
     console.error("[CLOUD STORE] Failed to write store file:", err.message);
     throw err;
+  } finally {
+    for (const file of [tempFile, backupTemp]) {
+      try { fs.unlinkSync(file); } catch (err) {
+        if (err.code !== "ENOENT") console.error("Could not remove temporary store file:", err.message);
+      }
+    }
   }
 }
 
+function newestFirst(a, b) {
+  return (Date.parse(b.created_at || b.shift_date) || 0) - (Date.parse(a.created_at || a.shift_date) || 0)
+    || String(b.entry_id).localeCompare(String(a.entry_id));
+}
+
+function dayIndex(entries) {
+  if (entries !== indexedEntries) {
+    entriesByDay = new Map();
+    for (const row of entries) {
+      const day = String(row.shift_date || "").slice(0, 10);
+      if (!entriesByDay.has(day)) entriesByDay.set(day, { rows: [], sorted: null });
+      entriesByDay.get(day).rows.push(row);
+    }
+    indexedEntries = entries;
+    sortedEntries = null;
+  }
+  return entriesByDay;
+}
+
 export const cloudStorage = {
+  entriesInRange(from, to) {
+    const entries = loadStore().entries;
+    if (!from && !to) return entries;
+    const index = dayIndex(entries);
+    if (from === to) return index.get(from)?.rows || [];
+    const result = [];
+    for (const [day, bucket] of index) {
+      if ((!from || day >= from) && (!to || day <= to)) {
+        for (const row of bucket.rows) result.push(row);
+      }
+    }
+    return result;
+  },
+
+  entriesForRegister(from, to) {
+    const entries = loadStore().entries;
+    const index = dayIndex(entries);
+    if (from && from === to) {
+      const bucket = index.get(from);
+      if (!bucket) return [];
+      return bucket.sorted ??= [...bucket.rows].sort(newestFirst);
+    }
+    if (from || to) return this.entriesInRange(from, to).sort(newestFirst);
+    return sortedEntries ??= [...entries].sort(newestFirst);
+  },
+
+  getRevision() {
+    return [loadStore().last_updated, storeMtime];
+  },
+
   getBootstrap() {
     const s = loadStore();
     return {
@@ -439,67 +525,17 @@ export const cloudStorage = {
     return loadStore().entries;
   },
 
-  saveEntry(entry) {
-    const s = loadStore();
-    if (!entry.entry_id) {
-      entry.entry_id = `ent_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    }
-
-    normalizeEntryIdentity(entry);
-    // 1 Oct through 16 Oct 2026 entries are never locked
-    const shiftDay = String(entry.shift_date || "").slice(0, 10);
-    if ((shiftDay >= "2026-10-01" && shiftDay <= "2026-10-16") || shiftDay === "2026-10-19" || shiftDay === "2026-10-20" || shiftDay === "2026-10-23") {
-      entry.status = "submitted";
-      entry.locked_at = null;
-    }
-
-    // If covered by an active grant / Special Approval, entry is always editable and submitted
-    const grants = s.accessRequests || [];
-    const now = Date.now();
-    const hasGrant = grants.some(
-      (g) =>
-        g.status === "approved" &&
-        (!g.requested_by || g.requested_by === "*" || g.requested_by === "all" || g.is_special || g.requested_by === entry.entered_by) &&
-        String(g.plant_id || "1040") === String(entry.plant_id || "1040") &&
-        g.unlock_until &&
-        new Date(g.unlock_until).getTime() > now &&
-        (g.dates || []).includes(shiftDay)
-    );
-    if (hasGrant) {
-      entry.status = "submitted";
-      entry.locked_at = null;
-    }
-
-    let idx = s.entries.findIndex((e) => e.entry_id === entry.entry_id);
-    if (idx < 0) {
-      idx = s.entries.findIndex(
-        (e) =>
-          e.machine_id === entry.machine_id &&
-          String(e.shift_date || "").slice(0, 10) === shiftDay &&
-          String(e.shift_id || "") === String(entry.shift_id || "") &&
-          String(e.plant_id || "1040") === String(entry.plant_id || "1040")
-      );
-      if (idx >= 0) entry.entry_id = s.entries[idx].entry_id;
-    }
-    const updatedEntry = {
-      ...entry,
-      updated_at: new Date().toISOString(),
-    };
-
-    if (idx >= 0) {
-      s.entries[idx] = updatedEntry;
-    } else {
-      s.entries.unshift(updatedEntry);
-    }
-
-    saveStore();
-    return updatedEntry;
+  saveEntry(entry, auditEntry) {
+    return this.saveEntriesBatch([entry], auditEntry)[0];
   },
 
-  saveEntriesBatch(entriesList) {
+  saveEntriesBatch(entriesList, auditEntry) {
     const s = loadStore();
-    if (!Array.isArray(entriesList)) return [];
-
+    const byId = new Map(s.entries.map(e => [e.entry_id, e]));
+    const key = e => JSON.stringify([String(e.plant_id || "1040"), String(e.shift_date || "").slice(0, 10), String(e.shift_id), String(e.machine_id)]);
+    const byShift = new Map(s.entries.map(e => [key(e), e]));
+    const replacements = new Map();
+    const added = [];
     const processed = [];
     for (const entry of entriesList) {
       if (!entry.entry_id) {
@@ -526,19 +562,43 @@ export const cloudStorage = {
         entry.status = "submitted";
         entry.locked_at = null;
       }
-      const idx = s.entries.findIndex((e) => e.entry_id === entry.entry_id);
-      const updatedEntry = {
-        ...entry,
-        updated_at: new Date().toISOString(),
-      };
-      if (idx >= 0) {
-        s.entries[idx] = updatedEntry;
-      } else {
-        s.entries.unshift(updatedEntry);
+      const existing = byId.get(entry.entry_id) || byShift.get(key(entry));
+      if (existing && key(existing) !== key(entry)) throw new Error("Entry identity mismatch.");
+      if ("expected_updated_at" in entry && entry.expected_updated_at !== existing?.updated_at &&
+          entry.save_request_id && existing?.save_request_id === entry.save_request_id) {
+        processed.push(existing);
+        continue;
       }
+      if ("expected_updated_at" in entry && (existing?.updated_at || null) !== entry.expected_updated_at) {
+        const err = new Error("This row changed since it was opened. Your changes have not been saved. Review the latest entry before retrying.");
+        err.status = 409;
+        throw err;
+      }
+      delete entry.expected_updated_at;
+      const updatedEntry = { ...entry, entry_id: existing?.entry_id || entry.entry_id,
+        updated_at: new Date(Math.max(Date.now(), (Date.parse(existing?.updated_at) || 0) + 1)).toISOString() };
+      if (!existing) added.push(updatedEntry.entry_id);
+      replacements.set(updatedEntry.entry_id, updatedEntry);
+      byId.set(updatedEntry.entry_id, updatedEntry);
+      byShift.set(key(updatedEntry), updatedEntry);
       processed.push(updatedEntry);
     }
 
+    if (!replacements.size) return processed;
+    s.entries = [...added.reverse().map(id => replacements.get(id)), ...s.entries.map(e => replacements.get(e.entry_id) || e)];
+    if (auditEntry) {
+      s.auditLog.unshift({
+        id: auditEntry.id || `aud_${Date.now()}`,
+        action: auditEntry.action || "UPDATE",
+        summary: auditEntry.summary || "System action",
+        changed_by: auditEntry.changed_by || "u_admin",
+        changed_by_name: auditEntry.changed_by_name || "Admin",
+        changed_at: new Date().toISOString(),
+      });
+      if (s.auditLog.length > 500) {
+        s.auditLog = s.auditLog.slice(0, 500);
+      }
+    }
     saveStore();
     console.log(`[CLOUD STORE] Batch saved ${processed.length} entries on AWS Cloud`);
     return processed;
@@ -896,22 +956,6 @@ export const cloudStorage = {
 
     saveStore();
     return request;
-  },
-
-  addAuditLog(auditEntry) {
-    const s = loadStore();
-    s.auditLog.unshift({
-      id: auditEntry.id || `aud_${Date.now()}`,
-      action: auditEntry.action || "UPDATE",
-      summary: auditEntry.summary || "System action",
-      changed_by: auditEntry.changed_by || "u_admin",
-      changed_by_name: auditEntry.changed_by_name || "Admin",
-      changed_at: new Date().toISOString(),
-    });
-    if (s.auditLog.length > 500) {
-      s.auditLog = s.auditLog.slice(0, 500);
-    }
-    saveStore();
   },
 
   getAutoEmailConfig() {

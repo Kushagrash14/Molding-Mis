@@ -5,7 +5,7 @@ import { fileURLToPath } from "url";
 import { cloudStorage } from "./storage.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SESSION_FILE = path.join(__dirname, "data", "sessions.json");
+const SESSION_FILE = path.join(process.env.OEE_DATA_DIR || path.join(__dirname, "data"), "sessions.json");
 const COOKIE = "mis_session";
 const SESSION_MS = 15 * 24 * 60 * 60 * 1000;
 const OTP_MS = 10 * 60 * 1000;
@@ -374,7 +374,7 @@ export function assertCanWriteEntry(user, entry) {
   }
 }
 
-export function scopeBootstrap(user) {
+export function scopeBootstrap(user, query = {}) {
   const data = cloudStorage.getBootstrap();
   const allowed = new Set(accessiblePlantIds(user, data.plants));
   const isAdmin = user.role === "admin";
@@ -387,16 +387,18 @@ export function scopeBootstrap(user) {
     );
   });
   return {
+    ...(query.months === "1" ? { historyMonths: [...new Set(data.entries.filter(e => allowed.has(String(e.plant_id))).map(e => String(e.shift_date).slice(0, 7)))] } : {}),
     currentUser: user,
-    users: isAdmin ? data.users.map(publicUser) : [user],
+    users: isAdmin && (!query.view || query.view === "master") ? data.users.map(publicUser) : [user],
     master: data.master.filter((p) => allowed.has(String(p.plant_id))),
     machines: data.machines.filter((m) => allowed.has(String(m.plant_id))),
     shifts: data.shifts,
     locations: data.locations.filter((l) => data.plants.some((p) => p.location_id === l.location_id && allowed.has(String(p.plant_id)))),
     plants: data.plants.filter((p) => allowed.has(String(p.plant_id))),
     reasonCodes: data.reasonCodes,
-    entries: data.entries.filter((e) => allowed.has(String(e.plant_id))),
-    auditLog: isAdmin ? data.auditLog : [],
+    entries: query.entries === "none" ? [] : cloudStorage.entriesInRange(query.from, query.to).filter(e =>
+      allowed.has(String(e.plant_id)) && (!query.plant_id || String(e.plant_id) === query.plant_id)),
+    auditLog: isAdmin && (!query.view || query.view === "audit") ? data.auditLog : [],
     accessRequests: requests,
   };
 }

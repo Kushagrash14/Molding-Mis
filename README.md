@@ -45,3 +45,14 @@ See [AWS_DEPLOYMENT_GUIDE.md](./AWS_DEPLOYMENT_GUIDE.md) for full deployment ins
 - **Process Manager**: PM2
 - **Web Server**: Nginx Reverse Proxy
 
+
+### Production data backup and restore
+
+Run the following from the project directory. Choose a private backup directory on a separate disk or mounted backup volume. The backup contains the complete production store, including user and configuration data. The command prints the new snapshot directory after checking its contents.
+
+```sh
+node server/scripts/store-backup.js backup /mnt/oee-backups
+node server/scripts/store-backup.js restore /mnt/oee-backups/SNAPSHOT /srv/oee-restored
+```
+
+Use the actual snapshot directory in the second command. Restore verifies the checksum and entry count and creates a new directory. The API reads its data from `OEE_DATA_DIR` or the default `server/data`. These commands run on demand. Session files, environment settings and deployment secrets are outside this snapshot.

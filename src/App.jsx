@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo, useRef, useCallback } from "react";
+import { lazy, Suspense, useEffect, useState, useMemo, useRef, useCallback } from "react";
 import {
   SHIFTS,
   REASON_CODES,
@@ -6,6 +6,7 @@ import {
   PLANTS,
 } from "./data/referenceData.js";
 import {
+  addDaysToDateStr,
   todayStr,
   getProductionShiftDate,
   isShiftEntryLocked,
@@ -21,16 +22,16 @@ import {
 
 import TopBar from "./components/TopBar.jsx";
 import EntryForm from "./components/EntryForm.jsx";
-import EntriesTable from "./components/EntriesTable.jsx";
+const EntriesTable = lazy(() => import("./components/EntriesTable.jsx"));
 import EditModal from "./components/EditModal.jsx";
-import Dashboard from "./components/Dashboard.jsx";
-import MasterAdmin from "./components/MasterAdmin.jsx";
+const Dashboard = lazy(() => import("./components/Dashboard.jsx"));
+const MasterAdmin = lazy(() => import("./components/MasterAdmin.jsx"));
 import AuditLogView from "./components/AuditLogView.jsx";
-import CycleTimeTracker from "./components/CycleTimeTracker.jsx";
+const CycleTimeTracker = lazy(() => import("./components/CycleTimeTracker.jsx"));
 import AccessRequests from "./components/AccessRequests.jsx";
-import DailyUpdateView from "./components/DailyUpdateView.jsx";
+const DailyUpdateView = lazy(() => import("./components/DailyUpdateView.jsx"));
 import LoginScreen from "./components/LoginScreen.jsx";
-import AutoEmailManager from "./components/AutoEmailManager.jsx";
+const AutoEmailManager = lazy(() => import("./components/AutoEmailManager.jsx"));
 import { grantCovers } from "./lib/accessGrants.js";
 
 const TABS_BY_ROLE = {
@@ -80,7 +81,7 @@ function defaultTabFor(role) {
 }
 
 export default function App() {
-  const saved = loadState();
+  const [saved] = useState(loadState);
 
   const [master, setMaster] = useState(() => (Array.isArray(saved?.master) ? saved.master : []));
   const [machines, setMachines] = useState(() => (Array.isArray(saved?.machines) ? saved.machines : []));
@@ -182,15 +183,19 @@ export default function App() {
   const [auditLog, setAuditLog] = useState(saved?.auditLog ?? []);
   const [accessRequests, setAccessRequests] = useState([]);
 
-  // Ref to track which machine_ids operator is actively typing in (never overwrite these during sync)
-  const dirtyMachinesRef = useRef(new Set());
-  const pendingEntryIdsRef = useRef(new Set());
-  const confirmedEntryIdsRef = useRef(new Set());
+  const referenceRevision = useRef("");
+  const writeRevision = useRef(0);
+  const [refreshCount, refresh] = useState(0);
+  const [dataRevision, setDataRevision] = useState(0);
+  const [loadedScope, setLoadedScope] = useState("");
+  const [syncError, setSyncError] = useState("");
+  const [dashboardTab, setDashboardTab] = useState("Monthly MIS");
+  const [rmRange, setRmRange] = useState(null);
+  const [historyMonths, setHistoryMonths] = useState([]);
+  const [dailyFrom, setDailyFrom] = useState(selectedShiftDate);
+  const [dailyTo, setDailyTo] = useState(selectedShiftDate);
 
-  // Callback passed to EntryForm so it can report dirty machines in real-time
-  const handleDirtyChange = useCallback((dirtySet) => {
-    dirtyMachinesRef.current = dirtySet;
-  }, []);
+
 
   
   const [currentUser, setCurrentUser] = useState(null);
@@ -205,14 +210,15 @@ export default function App() {
     return getUserAccessibleLocations(currentUser, plants, locations);
   }, [currentUser, plants, locations]);
 
+  const [tab, setTab] = useState(() => defaultTabFor(currentUser?.role || "operator"));
   // Ensure active plant is within user's accessible scope
   useEffect(() => {
     if (currentUser && accessiblePlants.length > 0) {
-      if (!accessiblePlants.some((p) => p.plant_id === selectedPlantId)) {
+      if ((selectedPlantId !== "all" || tab === "entry") && !accessiblePlants.some((p) => p.plant_id === selectedPlantId)) {
         setSelectedPlantId(accessiblePlants[0].plant_id);
       }
     }
-  }, [currentUser, accessiblePlants, selectedPlantId]);
+  }, [currentUser, accessiblePlants, selectedPlantId, tab]);
 
   // Strictly filter entries visible to currentUser based on assigned plant scope
   const authorizedEntries = useMemo(() => {
@@ -226,7 +232,7 @@ export default function App() {
     return entries.filter((e) => accessiblePlants.some((p) => p.plant_id === e.plant_id));
   }, [entries, currentUser, accessiblePlants]);
 
-  const [tab, setTab] = useState(() => defaultTabFor(currentUser?.role || "operator"));
+
   const [editing, setEditing] = useState(null);
 
   // Strictly enforce tab accessibility by role (e.g. Dashboard Viewer only sees Dashboard)
@@ -238,32 +244,10 @@ export default function App() {
     }
   }, [currentUser?.role, tab]);
 
-  // Persist master data, config, and entries to localStorage
+  // Cache reference settings used before the first sync.
   useEffect(() => {
-    saveState({
-      master,
-      machines,
-      shifts,
-      reasonCodes,
-      locations,
-      plants,
-      selectedPlantId,
-      entries,
-      auditLog,
-      users,
-    });
-  }, [
-    master,
-    machines,
-    shifts,
-    reasonCodes,
-    locations,
-    plants,
-    selectedPlantId,
-    entries,
-    auditLog,
-    users,
-  ]);
+    saveState({ shifts, reasonCodes, locations, plants, selectedPlantId });
+  }, [shifts, reasonCodes, locations, plants, selectedPlantId]);
 
   // Lock system: any submitted entry outside the eligible shift window (older than 24h standard / 48h weekend grace window) gets locked automatically.
   // Exception: entries covered by an active grant / Special Approval or the unlocked window remain editable.
@@ -318,178 +302,82 @@ export default function App() {
     };
   }, []);
 
-  // Central AWS Cloud Sync: smart merge — never overwrite rows operator is actively editing
+  const query = new URLSearchParams({ view: tab });
+  if (tab === "entry") {
+    query.set("plant_id", selectedPlantId);
+    query.set("from", addDaysToDateStr(selectedShiftDate, -1));
+    query.set("to", selectedShiftDate);
+  } else if (tab === "daily_update") {
+    query.set("from", dailyFrom);
+    query.set("to", dailyTo);
+  } else if (tab === "cycle" || tab === "dashboard") {
+    if (selectedPlantId && selectedPlantId !== "all") query.set("plant_id", selectedPlantId);
+    const year = selectedMonth.slice(0, 4);
+    const yearly = tab === "dashboard" && dashboardTab === "Yearly MIS";
+    const material = tab === "dashboard" && dashboardTab === "RM Consumption";
+    if (material) query.set("months", "1");
+    query.set("from", material && rmRange ? rmRange[0] : yearly ? year + "-01-01" : selectedMonth + "-01");
+    query.set("to", material && rmRange ? rmRange[1] : yearly ? year + "-12-31" : selectedMonth + "-31");
+  } else {
+    query.set("entries", "none");
+  }
+  const scope = query.toString();
+  const sessionScope = JSON.stringify([currentUser?.id, scope]);
+  const activeScope = useRef(sessionScope);
+  activeScope.current = sessionScope;
   useEffect(() => {
     if (!currentUser) return;
-    let isMounted = true;
-
-    // Smart merge: cloud data wins ONLY for machines not currently dirty (being typed in)
-    function smartMergeEntries(incomingEntries) {
-      setEntries((prev) => {
-        const dirty = dirtyMachinesRef.current; // Set<machine_id> currently being edited
-        const pending = pendingEntryIdsRef.current;
-        const confirmed = confirmedEntryIdsRef.current;
-        const entryKey = (e) =>
-          `${String(e.shift_date || "").slice(0, 10)}__${String(e.shift_id || "")}__${e.machine_id}__${String(e.plant_id || "1040")}`;
-        const keepLocal = (localEntry, seen) =>
-          !seen.has(entryKey(localEntry)) &&
-          (pending.has(localEntry.entry_id) || confirmed.has(localEntry.entry_id));
-
-        const areEntriesIdentical = (a, b) => {
-          if (a === b) return true;
-          if (!a || !b) return false;
-          if (a.length !== b.length) return false;
-          for (let i = 0; i < a.length; i++) {
-            const ai = a[i];
-            const bi = b[i];
-            if (ai.entry_id !== bi.entry_id) return false;
-            if (ai.updated_at !== bi.updated_at) return false;
-            if (ai.status !== bi.status) return false;
-            if (ai.ok_prod !== bi.ok_prod) return false;
-            if (ai.run_hour !== bi.run_hour) return false;
-            if (ai.total_rej !== bi.total_rej) return false;
-          }
-          return true;
-        };
-
-        if (!dirty || dirty.size === 0) {
-          const cloud = incomingEntries.map(presentEntry);
-          const seen = new Set(cloud.map(entryKey));
-          for (const localEntry of prev) {
-            if (keepLocal(localEntry, seen)) cloud.push(localEntry);
-          }
-          if (areEntriesIdentical(prev, cloud)) return prev;
-          return cloud;
-        }
-        // Build a map of current local entries for fast lookup
-        const localMap = new Map(prev.map((e) => [e.entry_id, e]));
-        const result = [];
-        const handled = new Set();
-
-        // Process cloud entries
-        for (const cloudEntry of incomingEntries) {
-          const key = entryKey(cloudEntry);
-          if (dirty.has(cloudEntry.machine_id)) {
-            // Operator is actively editing this machine → keep local version
-            const localVer = localMap.get(cloudEntry.entry_id) ||
-              prev.find(
-                (e) =>
-                  e.machine_id === cloudEntry.machine_id &&
-                  e.shift_date === cloudEntry.shift_date &&
-                  e.shift_id === cloudEntry.shift_id &&
-                  (e.plant_id || "1040") === (cloudEntry.plant_id || "1040")
-              );
-            result.push(presentEntry(localVer || cloudEntry));
-          } else {
-            // Not dirty → cloud is authoritative (another PC may have submitted this)
-            result.push(presentEntry(cloudEntry));
-          }
-          handled.add(key);
-        }
-
-        // Preserve any purely local entries (dirty rows not yet on cloud for today)
-        for (const localEntry of prev) {
-          const key = entryKey(localEntry);
-          if (!handled.has(key) && (dirty.has(localEntry.machine_id) || pending.has(localEntry.entry_id) || confirmed.has(localEntry.entry_id))) {
-            result.push(localEntry);
-          }
-        }
-
-        if (areEntriesIdentical(prev, result)) return prev;
-        return result;
-      });
-    }
-
-    let lastSyncTime = 0;
-    async function syncFromCloud(force = false) {
-      if (!force && Date.now() - lastSyncTime < 10000) return;
-      lastSyncTime = Date.now();
+    let active = true;
+    let busy = false;
+    let revision = "";
+    const controller = new AbortController();
+    async function sync() {
+      if (busy || document.hidden) return;
+      busy = true;
+      const before = writeRevision.current;
       try {
-        const res = await fetch("/api/bootstrap");
+        const res = await fetch("/api/bootstrap?" + scope, {
+          signal: controller.signal,
+          headers: { "X-Sync-Revision": revision, "X-Reference-Revision": referenceRevision.current },
+        });
+        if (!active) return;
         if (res.status === 401) {
-          setCurrentUser(null);
-          saveSession(null);
+          setEntries([]); setUsers([]); setAuditLog([]); setAccessRequests([]); setEditing(null);
+          setLoadedScope(""); setCurrentUser(null); saveSession(null);
           return;
         }
-        if (!res.ok) return;
+        if (res.status === 304) { setSyncError(""); return; }
+        if (!res.ok) throw new Error("Could not refresh production data.");
         const data = await res.json();
-        if (!isMounted) return;
-        if (data.currentUser) {
-          setCurrentUser(data.currentUser);
-          saveSession(data.currentUser);
-        }
-
-        // Fast O(1) sample-compare helper: avoid heavy JSON.stringify on thousands of master rows
-        const stableSet = (setter, newData) => {
-          setter((prev) => {
-            if (prev === newData) return prev;
-            if (!prev || !newData) return newData;
-            if (Array.isArray(prev) && Array.isArray(newData)) {
-              if (prev.length !== newData.length) return newData;
-              if (prev.length === 0) return prev;
-              const mid = Math.floor(prev.length / 2);
-              for (const idx of [0, mid, prev.length - 1]) {
-                const p = prev[idx];
-                const n = newData[idx];
-                if (!p || !n) return newData;
-                const pk = p.id || p.sap_code || p.machine_id || p.plant_id || p.shift_id;
-                const nk = n.id || n.sap_code || n.machine_id || n.plant_id || n.shift_id;
-                if (pk !== nk) return newData;
-                if (p.updated_at !== n.updated_at) return newData;
-              }
-              return prev;
-            }
-            return newData;
-          });
-        };
-
-        if (Array.isArray(data.users) && data.users.length > 0) {
-          setUsers(data.users);
-        }
-        if (Array.isArray(data.entries)) {
-          smartMergeEntries(data.entries);
-        }
-        if (Array.isArray(data.master) && data.master.length > 0) {
-          stableSet(setMaster, data.master);
-        }
-        if (Array.isArray(data.machines) && data.machines.length > 0) {
-          stableSet(setMachines, data.machines);
-        }
-        if (Array.isArray(data.shifts) && data.shifts.length > 0) {
-          stableSet(setShifts, data.shifts);
-        }
-        if (Array.isArray(data.plants) && data.plants.length > 0) {
-          stableSet(setPlants, data.plants);
-        }
-        if (Array.isArray(data.locations) && data.locations.length > 0) {
-          stableSet(setLocations, data.locations);
-        }
-        if (Array.isArray(data.reasonCodes) && data.reasonCodes.length > 0) {
-          stableSet(setReasonCodes, data.reasonCodes);
-        }
-        if (Array.isArray(data.auditLog)) {
-          stableSet(setAuditLog, data.auditLog);
-        }
-        if (Array.isArray(data.accessRequests)) {
-          stableSet(setAccessRequests, data.accessRequests);
-        }
+        if (!active || before !== writeRevision.current) return;
+        revision = res.headers.get("X-Sync-Revision") || "";
+        referenceRevision.current = res.headers.get("X-Reference-Revision") || "";
+        const apply = (setter, value) => setter(prev => JSON.stringify(prev) === JSON.stringify(value) ? prev : value);
+        apply(setCurrentUser, data.currentUser);
+        if (data.historyMonths) apply(setHistoryMonths, data.historyMonths);
+        for (const [setter, rows] of [[setUsers,data.users], [setMaster,data.master], [setMachines,data.machines],
+          [setShifts,data.shifts], [setPlants,data.plants], [setLocations,data.locations], [setReasonCodes,data.reasonCodes],
+          [setAuditLog,data.auditLog], [setAccessRequests,data.accessRequests]]) if (Array.isArray(rows)) apply(setter, rows);
+        setEntries(data.entries.map(presentEntry));
+        setDataRevision(n => n + 1);
+        setLoadedScope(sessionScope);
+        setSyncError("");
       } catch (err) {
-        console.log("Cloud sync silent fallback to cache:", err.message);
-      }
+        if (active) setSyncError(err.message);
+      } finally { busy = false; }
     }
-
-    syncFromCloud(true);
-    const interval = setInterval(() => syncFromCloud(false), 30000);
-    const handleFocus = () => syncFromCloud(false);
-    window.addEventListener("focus", handleFocus);
-
+    sync();
+    const timer = setInterval(sync, 30000);
+    document.addEventListener("visibilitychange", sync);
+    window.addEventListener("focus", sync);
     return () => {
-      isMounted = false;
-      clearInterval(interval);
-      window.removeEventListener("focus", handleFocus);
+      active = false;
+      controller.abort();
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", sync);
+      window.removeEventListener("focus", sync);
     };
-  }, [currentUser?.id]); // eslint-disable-line react-hooks/exhaustive-deps
-
+  }, [sessionScope, refreshCount]);
 
   function handleLogin(user) {
     setCurrentUser(user);
@@ -498,6 +386,14 @@ export default function App() {
   }
 
   function handleLogout() {
+    referenceRevision.current = "";
+    setEntries([]);
+    setUsers([]);
+    setAuditLog([]);
+    setAccessRequests([]);
+    setLoadedScope("");
+    setEditing(null);
+    setDashboardTab("Monthly MIS");
     fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     clearState();
     setCurrentUser(null);
@@ -505,94 +401,34 @@ export default function App() {
     setTab("entry");
   }
 
-  function addEntry(entry) {
-    if (currentUser?.role === "analyst" || currentUser?.role === "dashboard_viewer" || currentUser?.role === "viewer") {
-      alert("Analysts have strictly read-only access and cannot submit entries.");
-      return;
-    }
-    const entryToSave = {
-      ...entry,
-      entry_id: entry.entry_id || `ent_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      plant_id: String(entry.plant_id || selectedPlantId || "1040"),
-      shift_id: String(entry.shift_id || ""),
-      shift_date: String(entry.shift_date || "").slice(0, 10),
-      updated_at: new Date().toISOString(),
-    };
-    pendingEntryIdsRef.current.add(entryToSave.entry_id);
-
-    setEntries((prev) => {
-      const idx = prev.findIndex(
-        (e) =>
-          e.entry_id === entryToSave.entry_id ||
-          (e.shift_date === entryToSave.shift_date &&
-            e.shift_id === entryToSave.shift_id &&
-            e.machine_id === entryToSave.machine_id &&
-            (!entryToSave.plant_id || e.plant_id === entryToSave.plant_id))
-      );
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = { ...prev[idx], ...entryToSave, entry_id: prev[idx].entry_id };
-        return next;
-      }
-      return [entryToSave, ...prev];
+  async function submitRows(rows) {
+    const targetScope = activeScope.current;
+    const res = await fetch("/api/entries/batch", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ entries: rows }),
     });
-
-    return fetch("/api/entries", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(entryToSave),
-    })
-      .then(async (res) => {
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.entry) {
-          throw new Error(data.error || "Server did not save this entry.");
-        }
-        pendingEntryIdsRef.current.delete(entryToSave.entry_id);
-        confirmedEntryIdsRef.current.add(data.entry.entry_id || entryToSave.entry_id);
-        setEntries((prev) =>
-          prev.map((e) => (e.entry_id === entryToSave.entry_id ? data.entry : e))
-        );
-        return data.entry;
-      })
-      .catch((err) => {
-        console.error("Cloud save entry error:", err);
-        throw err;
-      });
+    const data = await res.json();
+    if (!res.ok || data.entries?.length !== rows.length) throw new Error(data.error || "Save could not be confirmed.");
+    writeRevision.current++;
+    if (activeScope.current === targetScope) {
+      const saved = new Map(data.entries.map(e => [e.entry_id, e]));
+      setEntries(prev => [...saved.values(), ...prev.filter(e => !saved.has(e.entry_id))]);
+    }
+    return data.entries;
   }
 
-  function runLockJob() {
-    let count = 0;
-    setEntries((prev) =>
-      prev.map((e) => {
-        if (isDateInUnlockedWindow(e.shift_date)) {
-          if (e.status === "locked") {
-            return { ...e, status: "submitted", locked_at: null };
-          }
-          return e;
-        }
-        const granted = Boolean(grantCovers(accessRequests, e.entered_by, e.plant_id, e.shift_date));
-        if (granted) {
-          if (e.status === "locked") {
-            return { ...e, status: "submitted", locked_at: null };
-          }
-          return e;
-        }
-        if (e.status === "submitted" && isShiftEntryLocked(e, shifts)) {
-          count++;
-          return { ...e, status: "locked", locked_at: new Date().toISOString() };
-        }
-        return e;
-      })
-    );
-    alert(
-      count > 0
-        ? `${count} historical entry(ies) past shift cutoff grace window (24h standard / 48h Saturday) locked.`
-        : "All submitted entries are within active shift, grace window (24h standard / 48h Saturday), or active approval window."
-    );
+  async function runLockJob() {
+    try {
+      const res = await fetch("/api/lock-cutoff", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Lock check failed.");
+      refresh(n => n + 1);
+      alert(`Locked ${data.lockedCount} entries.`);
+    } catch (err) { alert(err.message); }
   }
 
-  function saveEdit(original, updated) {
-    setEntries((prev) => prev.map((e) => (e.entry_id === original.entry_id ? updated : e)));
+  async function saveEdit(original, updated) {
+
     let auditObj = null;
     if (original.status === "locked") {
       auditObj = {
@@ -604,16 +440,20 @@ export default function App() {
         changed_by_name: currentUser.name,
         changed_at: new Date().toISOString(),
       };
-      setAuditLog((prev) => [auditObj, ...prev]);
     }
-    setEditing(null);
-
-    // Save directly to AWS Cloud
-    fetch(`/api/entries/${original.entry_id}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...updated, auditEntry: auditObj }),
-    }).catch((err) => console.error("Cloud update entry error:", err));
+    try {
+      const res = await fetch(`/api/entries/${original.entry_id}`, {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...updated, expected_updated_at: original.updated_at || null, auditEntry: auditObj }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.entry) throw new Error(data.error || "Save could not be confirmed.");
+      writeRevision.current++;
+      setEntries(prev => [data.entry, ...prev.filter(e => e.entry_id !== data.entry.entry_id)]);
+      if (auditObj) setAuditLog(prev => [auditObj, ...prev]);
+      setDataRevision(n => n + 1);
+      setEditing(null);
+    } catch (err) { alert(err.message); }
   }
 
   async function submitAccessRequest(payload) {
@@ -734,8 +574,10 @@ export default function App() {
       />
 
       <div className="shell">
-        <main className="content">
-          {tab === "entry" && (role === "operator" || role === "admin") && (
+        <main className="content"><Suspense fallback={<p role="status">Loading screen...</p>}>
+          {syncError && <p role="alert">{syncError} <button onClick={() => refresh(n => n + 1)}>Retry</button></p>}
+          {loadedScope !== sessionScope && !syncError && <p role="status">Loading production data...</p>}
+          {tab === "entry" && loadedScope === sessionScope && (role === "operator" || role === "admin") && (
             <EntryForm
               entries={authorizedEntries}
               master={master}
@@ -749,15 +591,14 @@ export default function App() {
               onShiftDateChange={setSelectedShiftDate}
               selectedShiftId={selectedShiftId}
               onShiftChange={setSelectedShiftId}
-              onSubmit={addEntry}
-              onDirtyChange={handleDirtyChange}
+              onSubmitRows={submitRows}
               currentUser={currentUser}
               accessGrants={accessRequests}
               onRequestAccess={submitAccessRequest}
             />
           )}
 
-          {tab === "mine" && (role === "operator" || role === "admin") && (
+          {tab === "mine" && loadedScope === sessionScope && (role === "operator" || role === "admin") && (
             <EntriesTable
               entries={authorizedEntries}
               master={master}
@@ -771,11 +612,13 @@ export default function App() {
               onEdit={tryEdit}
               accessGrants={accessRequests}
               viewerId={currentUser.id}
+              dataRevision={dataRevision}
+              defaultDate={selectedShiftDate}
               serverPaging
             />
           )}
 
-          {tab === "browse" && (role === "supervisor" || role === "plant_head" || role === "admin") && (
+          {tab === "browse" && loadedScope === sessionScope && (role === "supervisor" || role === "plant_head" || role === "admin") && (
             <div className="entries-workspace-wrapper">
               <div className="page-head" style={{ marginBottom: "10px" }}>
                 <div>
@@ -796,12 +639,14 @@ export default function App() {
                 reasonCodes={reasonCodes}
                 viewerRole="supervisor"
                 onEdit={() => {}}
-                serverPaging
+                dataRevision={dataRevision}
+              defaultDate={selectedShiftDate}
+              serverPaging
               />
             </div>
           )}
 
-          {tab === "all" && role === "admin" && (
+          {tab === "all" && loadedScope === sessionScope && role === "admin" && (
             <div className="entries-workspace-wrapper">
               <div className="page-head" style={{ marginBottom: "10px" }}>
                 <div>
@@ -809,12 +654,6 @@ export default function App() {
                   <p>Plant Admin view — Full override and edit access with silent audit logging.</p>
                 </div>
               </div>
-              {authorizedEntries.filter((e) => e.status === "locked").length === 0 && authorizedEntries.length > 0 && (
-                <div className="banner" style={{ marginBottom: "10px" }}>
-                  <strong>Tip —</strong> entries automatically lock once their shift date is past
-                  cutoff. Use &quot;Shift Cutoff Lock&quot; in the top bar to force-check now.
-                </div>
-              )}
               <EntriesTable
                 entries={authorizedEntries}
                 master={master}
@@ -825,7 +664,9 @@ export default function App() {
                 reasonCodes={reasonCodes}
                 viewerRole="admin"
                 onEdit={tryEdit}
-                serverPaging
+                dataRevision={dataRevision}
+              defaultDate={selectedShiftDate}
+              serverPaging
               />
             </div>
           )}
@@ -840,14 +681,9 @@ export default function App() {
               shifts={shifts}
               reasonCodes={reasonCodes}
               currentUser={currentUser}
-              onRefresh={() => {
-                fetch("/api/entries")
-                  .then((r) => r.json())
-                  .then((d) => {
-                    if (d?.entries) setEntries(d.entries);
-                  })
-                  .catch((err) => console.error(err));
-              }}
+              startDate={dailyFrom} endDate={dailyTo}
+              setStartDate={setDailyFrom} setEndDate={setDailyTo}
+              onRefresh={() => refresh(n => n + 1)}
             />
           )}
 
@@ -886,6 +722,8 @@ export default function App() {
 
           {tab === "dashboard" && (
             <Dashboard
+              activeTab={dashboardTab} setActiveTab={setDashboardTab}
+              setRmRange={setRmRange} historyMonths={historyMonths}
               entries={authorizedEntries}
               master={master}
               machines={machines}
@@ -952,7 +790,7 @@ export default function App() {
               <AuditLogView log={auditLog} />
             </div>
           )}
-        </main>
+        </Suspense></main>
       </div>
 
       {editing && (

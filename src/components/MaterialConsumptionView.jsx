@@ -1,3 +1,4 @@
+import { ReportPage, useReportPage } from "./ReportPage.jsx";
 import React, { useState, useMemo, useLayoutEffect } from "react";
 import * as XLSX from "xlsx";
 import { computeMetrics, findProduct } from "../lib/calculations.js";
@@ -67,6 +68,7 @@ export default function MaterialConsumptionView({
   selectedPlantId = "all",
   onSelectPlant,
   currentUser,
+  setRmRange, historyMonths,
   embedded = false,
   filtersOpen,
   onFiltersOpenChange,
@@ -114,7 +116,7 @@ export default function MaterialConsumptionView({
 
   // Extract all available months present in data + past 12 months for quick jumping back in time
   const availableMonths = useMemo(() => {
-    const set = new Set();
+    const set = new Set(historyMonths);
     entries.forEach((e) => {
       if (e.shift_date && e.shift_date.length >= 7) {
         set.add(e.shift_date.slice(0, 7));
@@ -128,7 +130,7 @@ export default function MaterialConsumptionView({
       set.add(ym);
     }
     return Array.from(set).sort().reverse();
-  }, [entries]);
+  }, [entries, historyMonths]);
 
   // Determine active date range based on filter type
   const { startDate, endDate, dateRangeLabel } = useMemo(() => {
@@ -176,6 +178,8 @@ export default function MaterialConsumptionView({
       dateRangeLabel: `${customStartDate} to ${customEndDate}`,
     };
   }, [dateFilterType, selectedYm, customStartDate, customEndDate]);
+
+  React.useEffect(() => { setRmRange?.([startDate, endDate]); }, [startDate, endDate, setRmRange]);
 
   // Extract flattened run-level records with consumption metrics
   const processedData = useMemo(() => {
@@ -656,6 +660,7 @@ export default function MaterialConsumptionView({
     (machineFilter !== "all" ? 1 : 0) +
     (searchTerm.trim() ? 1 : 0);
 
+  const pager = useReportPage(viewMode === "machine" ? machineSummary.length : viewMode === "summary" ? partSummary.length : filteredRecords.length);
   return (
     <div className={`rm-consumption-page${embedded ? " embedded" : ""}`} style={{ padding: embedded ? "0" : "0 0 12px", color: "#0f172a" }}>
       {!embedded && (
@@ -891,6 +896,7 @@ export default function MaterialConsumptionView({
       <div className={`rm-table-card${embedded ? " rm-table-card--solo" : ""}`}>
       <div className="rm-table-scroll">
         {/* View 1: Machine-Wise Summary Table */}
+      <ReportPage {...pager} />
         {viewMode === "machine" && (
             <table className="rm-data-table">
               <thead>
@@ -919,7 +925,7 @@ export default function MaterialConsumptionView({
                     </td>
                   </tr>
                 ) : (
-                  machineSummary.map((m, idx) => {
+                  machineSummary.slice(pager.start, pager.end).map((m, idx) => {
                     const share = totals.totalConsumption > 0 ? (m.totalConsumption / totals.totalConsumption) * 100 : 0;
                     const isExpanded = expandedMachineId === m.key;
                     return (
@@ -1093,7 +1099,7 @@ export default function MaterialConsumptionView({
                     </td>
                   </tr>
                 ) : (
-                  partSummary.map((p, idx) => {
+                  partSummary.slice(pager.start, pager.end).map((p, idx) => {
                     const share = totals.totalConsumption > 0 ? (p.totalConsumption / totals.totalConsumption) * 100 : 0;
                     return (
                       <tr
@@ -1211,7 +1217,7 @@ export default function MaterialConsumptionView({
                     </td>
                   </tr>
                 ) : (
-                  filteredRecords.map((r, idx) => (
+                  filteredRecords.slice(pager.start, pager.end).map((r, idx) => (
                     <tr
                       key={r.id}
                       style={{

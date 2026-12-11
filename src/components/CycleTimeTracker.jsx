@@ -1,3 +1,4 @@
+import { ReportPage, useReportPage } from "./ReportPage.jsx";
 import { Fragment, useMemo, useState } from "react";
 import { computeMetrics, findProduct } from "../lib/calculations.js";
 import { familyInPlant } from "../data/familyMolds.js";
@@ -213,6 +214,7 @@ export default function CycleTimeTracker({
     [searched, view, threshold]
   );
 
+  const pager = useReportPage(mode === "shift" ? visibleRows.length : visibleParts.length);
   const kpis = useMemo(() => {
     const eligible = parts.filter((p) => p.hrs >= minHours);
     const over = eligible.filter((p) => statusFor(p.pct, threshold).key === "over");
@@ -336,6 +338,7 @@ export default function CycleTimeTracker({
         </div>
       </div>
 
+      <ReportPage {...pager} />
       <div className="ct-table-wrap">
         {mode === "shift" ? (
           <table className="ct-table">
@@ -367,7 +370,7 @@ export default function CycleTimeTracker({
                   </td>
                 </tr>
               )}
-              {visibleRows.map((r) => (
+              {visibleRows.slice(pager.start, pager.end).map((r) => (
                 <tr key={`${r.part.key}_${r.id}`}>
                   <td className="strong">{fmtDate(r.date)}</td>
                   <td>{shiftName(r.shift)}</td>
@@ -422,7 +425,7 @@ export default function CycleTimeTracker({
                   </td>
                 </tr>
               )}
-              {visibleParts.map((p) => {
+              {visibleParts.slice(pager.start, pager.end).map((p) => {
                 const isOpen = expanded === p.key;
                 const st = statusFor(p.pct, threshold);
                 return (

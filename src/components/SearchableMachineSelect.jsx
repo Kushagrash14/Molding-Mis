@@ -39,13 +39,13 @@ export default function SearchableMachineSelect({
 
   // Filter machines based on search query
   const filteredMachines = useMemo(() => {
-    if (!search.trim()) return machines;
+    if (!search.trim()) return machines.slice(0, 60);
     const term = search.toLowerCase().trim();
     return machines.filter((m) => {
       const id = (m.machine_id || "").toLowerCase();
       const no = (m.machine_no || "").toLowerCase();
       return id.includes(term) || no.includes(term);
-    });
+    }).slice(0, 60);
   }, [machines, search]);
 
   const selectedMachine = useMemo(() => {

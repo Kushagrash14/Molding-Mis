@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef, useLayoutEffect } from "react";
 import ShiftKpiCards from "./ShiftKpiCards.jsx";
 import MachineSheetRow from "./MachineSheetRow.jsx";
 import RejectionModal from "./RejectionModal.jsx";
@@ -142,8 +142,7 @@ export default function EntryForm({
   selectedPlantId,
   selectedShiftDate,
   selectedShiftId,
-  onSubmit,
-  onDirtyChange,
+  onSubmitRows,
   currentUser,
   accessGrants = [],
   onRequestAccess,
@@ -202,17 +201,18 @@ export default function EntryForm({
   const [dirtyMachines, setDirtyMachines] = useState(new Set());
   const [savedMachines, setSavedMachines] = useState(new Set());
 
-  // Keep a stable ref to latest entries so the initialization effect can read current
-  // entries WITHOUT having entries in its dependency array (prevents sheet reset on sync)
-  const entriesRef = useRef(entries);
-  useEffect(() => {
-    entriesRef.current = entries;
-  }); // runs every render but does NOT trigger other effects
-
-  // Report dirty machines to parent App.jsx so sync can protect them
-  useEffect(() => {
-    onDirtyChange?.(dirtyMachines);
-  }, [dirtyMachines, onDirtyChange]);
+  const shiftRows = useMemo(() => new Map(entries.filter(e =>
+    String(e.shift_date || "").slice(0, 10) === shiftDate && String(e.shift_id) === String(shift)
+    && String(e.plant_id || "1040") === String(plant)).map(e => [e.machine_id, e])), [entries, plant, shiftDate, shift]);
+  const versions = useRef(new Map());
+  const draftRef = useRef(sheetData);
+  draftRef.current = sheetData;
+  const saving = useRef(new Set());
+  const [savingRows, setSavingRows] = useState(new Set());
+  const attempts = useRef(new Map());
+  const sheetKey = JSON.stringify([plant, shiftDate, shift]);
+  const lastSheetKey = useRef("");
+  const [machinePage, setMachinePage] = useState(0);
 
   // Modals state
   const [activeRejModal, setActiveRejModal] = useState(null); // { machineId, runIdx }
@@ -238,79 +238,27 @@ export default function EntryForm({
     selectedShiftRef.current = selectedShift;
   }); // runs every render, no effect triggered
 
-  // Initialize sheet matrix whenever plant, shift ID, shiftDate, or plantMachines change.
-  // CRITICAL: `entries` and `selectedShift` are intentionally NOT in this dependency array.
-  //   - entries excluded → cloud sync (setEntries) won't reset sheet mid-entry
-  //   - selectedShift excluded → setShifts() during sync won't reset sheet
-  //     (shift ID string `shift` already handles "user switched to different shift")
-  // We use entriesRef.current and selectedShiftRef.current to read latest values safely.
   useEffect(() => {
-    const currentEntries = entriesRef.current;
-    const currentShift = selectedShiftRef.current;
-    const initialSheet = {};
-    const initialSaved = new Set();
-
-    plantMachines.forEach((m) => {
-      const existing = currentEntries.find(
-        (e) =>
-          e.machine_id === m.machine_id &&
-          String(e.shift_date || "").slice(0, 10) === String(shiftDate || "").slice(0, 10) &&
-          String(e.shift_id || "") === String(shift || "") &&
-          (!plant || String(e.plant_id || "1040") === String(plant))
-      );
-
-      if (existing) {
-        initialSheet[m.machine_id] = convertSavedEntryToRuns(existing, currentShift);
-        initialSaved.add(m.machine_id);
-      } else {
-        initialSheet[m.machine_id] = [createDefaultRunForShift(currentShift)];
-      }
-    });
-
-    setSheetData(initialSheet);
-    setSavedMachines(initialSaved);
-    setDirtyMachines(new Set());
-  }, [plantMachines, shiftDate, shift, plant]); // ← entries & selectedShift intentionally excluded
-
-  // Once a row is on the server, keep it visible. Do not clear a row the operator is still typing.
-  useEffect(() => {
-    const currentShift = selectedShiftRef.current;
-    const match = (e, machineId) =>
-      e.machine_id === machineId &&
-      String(e.shift_date || "").slice(0, 10) === String(shiftDate || "").slice(0, 10) &&
-      String(e.shift_id || "") === String(shift || "") &&
-      (!plant || String(e.plant_id || "1040") === String(plant));
-
-    setSheetData((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      plantMachines.forEach((m) => {
-        if (dirtyMachines.has(m.machine_id)) return;
-        const existing = entries.find((e) => match(e, m.machine_id));
-        if (!existing) return;
-        const runs = convertSavedEntryToRuns(existing, currentShift);
-        if (JSON.stringify(next[m.machine_id] || null) !== JSON.stringify(runs)) {
-          next[m.machine_id] = runs;
-          changed = true;
-        }
-      });
-      return changed ? next : prev;
-    });
-
-    setSavedMachines((prev) => {
-      let changed = false;
-      const next = new Set(prev);
-      plantMachines.forEach((m) => {
-        if (entries.some((e) => match(e, m.machine_id)) && !next.has(m.machine_id)) {
-          next.add(m.machine_id);
-          changed = true;
-        }
-      });
-      return changed ? next : prev;
-    });
-  }, [entries, plantMachines, shiftDate, shift, plant, dirtyMachines]);
-
-
+    const reset = lastSheetKey.current !== sheetKey;
+    lastSheetKey.current = sheetKey;
+    if (reset) {
+      versions.current.clear();
+      attempts.current.clear();
+      setDirtyMachines(new Set());
+      setMachinePage(0);
+    }
+    const updates = {};
+    for (const m of plantMachines) {
+      const id = m.machine_id;
+      if (!reset && dirtyMachines.has(id)) continue;
+      const row = shiftRows.get(id);
+      if (!reset && versions.current.has(id) && versions.current.get(id) === row) continue;
+      versions.current.set(id, row);
+      updates[id] = row ? convertSavedEntryToRuns(row, selectedShiftRef.current) : [createDefaultRunForShift(selectedShiftRef.current)];
+    }
+    if (reset || Object.keys(updates).length) setSheetData(prev => reset ? updates : { ...prev, ...updates });
+    setSavedMachines(new Set(shiftRows.keys()));
+  }, [sheetKey, plantMachines, shiftRows, dirtyMachines]);
 
   // Update a single run within a machine's runs array
   const handleUpdateRun = useCallback((machineId, runIdx, fieldOrObj, val) => {
@@ -540,13 +488,19 @@ export default function EntryForm({
     setDirtyMachines((prev) => new Set(prev).add(machineId));
   }, [selectedShift, reasonCodes]);
 
+  const productsBySap = useMemo(() => new Map(plantMaster.map(p => [p.sap_code, p])), [plantMaster]);
   // Memoized previous shift info lookup for all plant machines
   const prevShiftMap = useMemo(() => {
     const map = {};
+    const entriesByMachine = new Map();
+    for (const e of entries) {
+      if (!entriesByMachine.has(e.machine_id)) entriesByMachine.set(e.machine_id, []);
+      entriesByMachine.get(e.machine_id).push(e);
+    }
     plantMachines.forEach((m) => {
-      const info = getPreviousShiftInfo(m.machine_id, shiftDate, shift, entries, shifts);
+      const info = getPreviousShiftInfo(m.machine_id, shiftDate, shift, entriesByMachine.get(m.machine_id), shifts);
       if (info && info.sap_code) {
-        const masterItem = plantMaster.find((p) => p.sap_code === info.sap_code);
+        const masterItem = productsBySap.get(info.sap_code);
         map[m.machine_id] = {
           ...info,
           master: masterItem || null,
@@ -554,7 +508,7 @@ export default function EntryForm({
       }
     });
     return map;
-  }, [plantMachines, shiftDate, shift, entries, shifts, plantMaster]);
+  }, [plantMachines, shiftDate, shift, entries, shifts, productsBySap]);
 
   // Previous Shift Mold Modal Confirmation Handlers
   const handleConfirmContinueSameMold = useCallback((machineId) => {
@@ -731,8 +685,8 @@ export default function EntryForm({
   );
 
   // Save a single machine's entry
-  const handleSaveMachineEntry = useCallback((machineId, options = {}) => {
-    const runs = sheetData[machineId];
+  const prepareEntry = (machineId) => {
+    const runs = sheetData[machineId]?.map(run => ({ ...run }));
     if (!runs || runs.length === 0) return;
 
     // Validate that if a sap_code is entered, mandatory fields are populated
@@ -783,7 +737,7 @@ export default function EntryForm({
 
       if (!r.running_cavity || Number(r.running_cavity) <= 0) {
         if (isFullShiftDown) {
-          const rMaster = plantMaster.find((m) => m.sap_code === r.sap_code);
+          const rMaster = productsBySap.get(r.sap_code);
           r.running_cavity = rMaster?.cavity || 1;
         } else {
           alert(`${moldLabel}: Enter running cavity.`);
@@ -819,7 +773,7 @@ export default function EntryForm({
 
     // Format entry object
     const formattedRuns = runs.map((r, idx) => {
-      const rMaster = plantMaster.find((m) => m.sap_code === r.sap_code);
+      const rMaster = productsBySap.get(r.sap_code);
       const runDtMins = calculateTotalDowntimeMinutes(r.reasons, reasonCodes);
       const isFullShiftDown = runDtMins >= 720 || runDtMins >= Math.round((Number(r.planned_hours) || 12) * 60);
       const runReasonsMap = normalizeReasonsMap(r.reasons);
@@ -900,16 +854,10 @@ export default function EntryForm({
             : primarySap)
         : `MULTI (${formattedRuns.map((r) => r.is_multi_cavity && r.cavity_parts ? r.cavity_parts.map((p) => p.sap_code).join("+") : r.sap_code).join(", ")})`;
 
-    const existing = entries.find(
-      (e) =>
-        e.machine_id === machineId &&
-        String(e.shift_date || "").slice(0, 10) === String(shiftDate || "").slice(0, 10) &&
-        String(e.shift_id || "") === String(shift || "") &&
-        (!plant || String(e.plant_id || "1040") === String(plant))
-    );
-
+    const existing = versions.current.get(machineId);
     const entry = {
-      entry_id: existing?.entry_id || `E-${Date.now()}-${machineId}`,
+      entry_id: existing?.entry_id || crypto.randomUUID?.() || `E-${Date.now()}-${machineId}`,
+      expected_updated_at: existing?.updated_at || null,
       shift_date: shiftDate,
       shift_id: shift,
       machine_id: machineId,
@@ -937,48 +885,67 @@ export default function EntryForm({
       last_edited_at: existing ? new Date().toISOString() : null,
     };
 
-    return Promise.resolve(onSubmit(entry))
-      .then(() => {
-        setDirtyMachines((prev) => {
+    return entry;
+  };
+
+  async function saveMachines(ids) {
+    if (!ids.length || ids.some(id => saving.current.has(id))) return;
+    const rows = ids.map(prepareEntry);
+    if (rows.some(row => !row)) return;
+    const drafts = new Map(ids.map(id => [id, sheetData[id]]));
+    for (const row of rows) {
+      const previous = attempts.current.get(row.machine_id);
+      if (previous?.draft === drafts.get(row.machine_id)) {
+        row.save_request_id = previous.requestId;
+        row.entry_id = previous.entryId;
+      } else {
+        row.save_request_id = crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+        attempts.current.set(row.machine_id, { draft: drafts.get(row.machine_id), requestId: row.save_request_id, entryId: row.entry_id });
+      }
+    }
+    ids.forEach(id => saving.current.add(id));
+    setSavingRows(new Set(saving.current));
+    const originalSheet = sheetKey;
+    try {
+      for (let i = 0; i < rows.length; i += 200) {
+        const saved = await onSubmitRows(rows.slice(i, i + 200));
+        if (lastSheetKey.current !== originalSheet) continue;
+        for (const row of saved) versions.current.set(row.machine_id, row);
+        setDirtyMachines(prev => {
           const next = new Set(prev);
-          next.delete(machineId);
+          for (const row of saved) {
+            if (draftRef.current[row.machine_id] === drafts.get(row.machine_id)) next.delete(row.machine_id);
+          }
           return next;
         });
-        setSavedMachines((prev) => new Set(prev).add(machineId));
-      })
-      .catch((err) => {
-        if (!options.quiet) {
-          alert(`Machine ${machineId} was not saved. ${err.message || "Server rejected the entry."}`);
-        }
-        throw err;
-      });
-  }, [sheetData, master, selectedShift, entries, shiftDate, shift, plant, isPastTwelveHours, currentUser, onSubmit, prevShiftMap, reasonCodes]);
-
-  // Save all modified machines in batch
-  const handleSaveAllModified = useCallback(() => {
-    const toSave = Array.from(dirtyMachines).filter((mId) => {
-      const runs = sheetData[mId] || [];
-      return runs.some(
-        (r) => Boolean(r.sap_code) || calculateTotalDowntimeMinutes(r.reasons, reasonCodes) >= 720
-      );
-    });
-
-    if (toSave.length === 0) {
-      alert("No modified machine entries to save.");
-      return;
-    }
-
-    Promise.allSettled(toSave.map((mId) => handleSaveMachineEntry(mId, { quiet: true }))).then((results) => {
-      const savedCount = results.filter((r) => r.status === "fulfilled").length;
-      const failedCount = results.length - savedCount;
-      if (failedCount === 0) {
-        alert(`Saved ${savedCount} machine entries for ${selectedShift.name || `Shift ${shift}`}.`);
-      } else {
-        alert(`Saved ${savedCount}. ${failedCount} could not be saved. Those rows are still marked unsaved.`);
       }
-    });
-  }, [dirtyMachines, sheetData, handleSaveMachineEntry, selectedShift, shift, reasonCodes]);
+    } catch (err) {
+      alert(err.message + " Unconfirmed rows are still marked as modified.");
+    } finally {
+      ids.forEach(id => saving.current.delete(id));
+      setSavingRows(new Set(saving.current));
+    }
+  }
 
+  // Give each row stable events while resolving the latest committed draft on click.
+  const events = useRef(null);
+  useLayoutEffect(() => {
+    events.current = { handleUpdateRun, handleUpdateStartTime, handleUpdateChangeOver, handleAddMold, handleRemoveMold, saveMachines };
+  });
+  const rowEvents = useMemo(() => new Map(plantMachines.map(({ machine_id: id }) => [id, {
+    onUpdateRun: (...args) => events.current.handleUpdateRun(id, ...args),
+    onUpdateStartTime: (...args) => events.current.handleUpdateStartTime(id, ...args),
+    onUpdateChangeOver: (...args) => events.current.handleUpdateChangeOver(id, ...args),
+    onAddMold: () => events.current.handleAddMold(id),
+    onRemoveMold: index => events.current.handleRemoveMold(id, index),
+    onOpenRejectionModal: runIdx => setActiveRejModal({ machineId: id, runIdx }),
+    onOpenDowntimeModal: runIdx => setActiveDtModal({ machineId: id, runIdx }),
+    onOpenMultiCavityModal: runIdx => setActiveMultiCavityModal({ machineId: id, runIdx }),
+    onOpenPrevMoldModal: () => setPrevMoldModalMachineId(id),
+    onSaveRow: () => events.current.saveMachines([id]),
+  }])), [plantMachines]);
+
+  const handleSaveAllModified = () => saveMachines([...dirtyMachines]);
   // Filter machines for table rendering based on search and status
   const filteredMachines = useMemo(() => {
     return plantMachines.filter((m) => {
@@ -1002,6 +969,9 @@ export default function EntryForm({
       return true;
     });
   }, [plantMachines, searchTerm, selectedStatusFilter, savedMachines]);
+
+  const pageCount = Math.max(1, Math.ceil(filteredMachines.length / 25));
+  const currentPage = Math.min(machinePage, pageCount - 1);
 
   // Rejection & Downtime Modals active run target
   const activeRejRun = useMemo(() => {
@@ -1188,11 +1158,11 @@ export default function EntryForm({
             type="button"
             className="btn-batch-save"
             onClick={handleSaveAllModified}
-            disabled={isFormLocked || dirtyMachines.size === 0}
+            disabled={isFormLocked || dirtyMachines.size === 0 || savingRows.size > 0}
             title={isFormLocked ? "Shift is locked in Read-Only mode" : "Save all changed machine entries for this shift"}
           >
             <span>{isFormLocked ? "🔒" : "💾"}</span>
-            <span>{isFormLocked ? "Locked" : `Save All (${dirtyMachines.size})`}</span>
+            <span>{isFormLocked ? "Locked" : savingRows.size ? `Saving (${savingRows.size})...` : `Save All (${dirtyMachines.size})`}</span>
           </button>
         </div>
       </div>
@@ -1240,7 +1210,7 @@ export default function EntryForm({
                 </td>
               </tr>
             ) : (
-              filteredMachines.map((m) => {
+              filteredMachines.slice(currentPage * 25, (currentPage + 1) * 25).map((m) => {
                 const runs = sheetData[m.machine_id] || [createDefaultRunForShift(selectedShift)];
                 const isModified = dirtyMachines.has(m.machine_id);
                 const isSaved = savedMachines.has(m.machine_id);
@@ -1251,33 +1221,13 @@ export default function EntryForm({
                     machine={m}
                     runs={runs}
                     showOee={showOee}
-                    onUpdateRun={(runIdx, fieldOrObj, val) =>
-                      handleUpdateRun(m.machine_id, runIdx, fieldOrObj, val)
-                    }
-                    onUpdateStartTime={(runIdx, newStartTime) =>
-                      handleUpdateStartTime(m.machine_id, runIdx, newStartTime)
-                    }
-                    onUpdateChangeOver={(runIdx, minutes) =>
-                      handleUpdateChangeOver(m.machine_id, runIdx, minutes)
-                    }
-                    onAddMold={() => handleAddMold(m.machine_id)}
-                    onRemoveMold={(runIdx) => handleRemoveMold(m.machine_id, runIdx)}
-                    onOpenRejectionModal={(runIdx) =>
-                      setActiveRejModal({ machineId: m.machine_id, runIdx })
-                    }
-                    onOpenDowntimeModal={(runIdx) =>
-                      setActiveDtModal({ machineId: m.machine_id, runIdx })
-                    }
-                    onOpenMultiCavityModal={(runIdx) =>
-                      setActiveMultiCavityModal({ machineId: m.machine_id, runIdx })
-                    }
+                    {...rowEvents.get(m.machine_id)}
                     prevShiftInfo={prevShiftMap[m.machine_id]}
-                    onOpenPrevMoldModal={(machineId) => setPrevMoldModalMachineId(machineId)}
                     master={plantMaster}
                     reasonCodes={reasonCodes}
                     isReadOnly={isFormLocked}
                     selectedShift={selectedShift}
-                    onSaveRow={() => handleSaveMachineEntry(m.machine_id)}
+                    isSaving={savingRows.has(m.machine_id)}
                     isSaved={isSaved}
                     isModified={isModified}
                   />
@@ -1287,6 +1237,12 @@ export default function EntryForm({
           </tbody>
         </table>
       </div>
+
+      {pageCount > 1 && <div className="table-pagination">
+        <button disabled={!currentPage} onClick={() => setMachinePage(currentPage - 1)}>Previous machines</button>
+        <span>{currentPage + 1} / {pageCount}</span>
+        <button disabled={currentPage + 1 >= pageCount} onClick={() => setMachinePage(currentPage + 1)}>Next machines</button>
+      </div>}
 
       {/* 4. Rejection Modal Instance */}
       {activeRejModal && activeRejRun && (

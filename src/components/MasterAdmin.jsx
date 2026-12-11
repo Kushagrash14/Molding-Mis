@@ -1,3 +1,4 @@
+import { ReportPage, useReportPage } from "./ReportPage.jsx";
 import { useState, useRef, useEffect } from "react";
 import { formatUserScopeLabel, getUserAccessiblePlants } from "../lib/permissions.js";
 import { calculateShiftDuration } from "../lib/calculations.js";
@@ -1006,6 +1007,8 @@ export default function MasterAdmin({
       u.role?.toLowerCase().includes(searchUser.toLowerCase())
   );
 
+  const machinePager = useReportPage(filteredMachines.length);
+  const userPager = useReportPage(filteredUsers.length);
   return (
     <div>
       {/* Master Center Header & Navigation */}
@@ -1672,7 +1675,6 @@ export default function MasterAdmin({
                     <option value={50}>50</option>
                     <option value={100}>100</option>
                     <option value={250}>250</option>
-                    <option value="all">All ({filteredProducts.length})</option>
                   </select>
                 </div>
 
@@ -2062,6 +2064,7 @@ export default function MasterAdmin({
             </span>
           </div>
 
+          <ReportPage {...machinePager} />
           <div className="table-wrap master-table-wrap" style={{ marginBottom: "18px" }}>
             <table>
               <thead>
@@ -2080,7 +2083,7 @@ export default function MasterAdmin({
                     </td>
                   </tr>
                 ) : (
-                  filteredMachines.map((m) => {
+                  filteredMachines.slice(machinePager.start, machinePager.end).map((m) => {
                   const p = plants.find((x) => x.plant_id === m.plant_id);
                   const l = p ? locations.find((loc) => loc.location_id === p.location_id) : null;
                   return (
@@ -2951,6 +2954,7 @@ export default function MasterAdmin({
             </div>
           </div>
 
+          <ReportPage {...userPager} />
           <div className="table-wrap master-table-wrap" style={{ marginBottom: "16px" }}>
             <table>
               <thead>
@@ -2973,7 +2977,7 @@ export default function MasterAdmin({
                     </td>
                   </tr>
                 ) : (
-                  filteredUsers.map((u) => (
+                  filteredUsers.slice(userPager.start, userPager.end).map((u) => (
                     <tr key={u.id}>
                       <td className="mono" style={{ fontWeight: 700 }}>
                         {u.employee_code || "—"}

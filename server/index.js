@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "path";
 import { fileURLToPath } from "url";
 import express from "express";
@@ -103,7 +104,17 @@ app.get("/api/auth/me", requireAuth, (req, res) => {
 
 app.get("/api/bootstrap", requireAuth, (req, res) => {
   try {
-    res.json(scopeBootstrap(req.user));
+    const revision = createHash("sha256").update(JSON.stringify([cloudStorage.getRevision(), req.user, req.originalUrl])).digest("hex");
+    if (req.get("X-Sync-Revision") === revision) return res.status(304).end();
+    res.set("X-Sync-Revision", revision);
+    const result = scopeBootstrap(req.user, req.query);
+    const referenceKeys = ["master", "machines", "shifts", "locations", "plants", "reasonCodes"];
+    const referenceRevision = createHash("sha256").update(JSON.stringify(referenceKeys.map(key => result[key]))).digest("hex");
+    res.set("X-Reference-Revision", referenceRevision);
+    if (req.get("X-Reference-Revision") === referenceRevision) {
+      for (const key of referenceKeys) delete result[key];
+    }
+    res.json(result);
   } catch (err) {
     sendError(res, err);
   }
@@ -140,7 +151,14 @@ app.delete("/api/users/:id", requireAuth, requireRole("admin"), (req, res) => {
 app.get("/api/entries", requireAuth, (req, res) => {
   const data = cloudStorage.getBootstrap();
   const allowed = new Set(accessiblePlantIds(req.user, data.plants));
-  let entries = data.entries.filter((e) => allowed.has(String(e.plant_id)));
+  let entries = cloudStorage.entriesForRegister(req.query.from, req.query.to).filter(e => allowed.has(String(e.plant_id)));
+  if (req.query.from || req.query.to || req.query.shift_id) {
+    entries = entries.filter(e => {
+      const day = String(e.shift_date || "").slice(0, 10);
+      return (!req.query.from || day >= req.query.from) && (!req.query.to || day <= req.query.to)
+        && (!req.query.shift_id || String(e.shift_id) === req.query.shift_id);
+    });
+  }
   const since = req.query.since;
   if (since) {
     const sinceDate = new Date(since);
@@ -197,15 +215,8 @@ app.get("/api/entries", requireAuth, (req, res) => {
     });
   }
 
-  // Newest first (created_at, fallback shift_date)
-  entries = [...entries].sort((a, b) => {
-    const ta = new Date(a.created_at || a.shift_date || 0).getTime();
-    const tb = new Date(b.created_at || b.shift_date || 0).getTime();
-    return tb - ta;
-  });
-
   const total = entries.length;
-  const hasPaging = req.query.limit != null && String(req.query.limit).length > 0;
+  const hasPaging = req.query.export !== "1";
   if (hasPaging) {
     const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
     const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
@@ -252,11 +263,10 @@ app.post("/api/entries/batch", requireAuth, limitWrites, (req, res) => {
     if (list.length > 200) {
       return res.status(400).json({ success: false, error: "Too many entries in one request." });
     }
+    const byId = new Map(cloudStorage.getEntries().map(e => [e.entry_id, e]));
     const prepared = list.map((raw) => {
       const entry = { ...raw };
-      const existing = entry.entry_id
-        ? cloudStorage.getEntries().find((e) => e.entry_id === entry.entry_id)
-        : null;
+      const existing = byId.get(entry.entry_id);
       if (existing) {
         assertPlant(req.user, existing.plant_id);
         entry.plant_id = existing.plant_id;
@@ -285,14 +295,14 @@ app.put("/api/entries/:id", requireAuth, limitWrites, (req, res) => {
     entry.entered_by = existing.entered_by;
     entry.entered_by_name = existing.entered_by_name;
     assertCanWriteEntry(req.user, entry);
-    const updated = cloudStorage.saveEntry(entry);
-    if (req.user.role === "admin" && req.body?.auditEntry) {
-      cloudStorage.addAuditLog({
-        ...req.body.auditEntry,
-        changed_by: req.user.id,
-        changed_by_name: req.user.name,
-      });
-    }
+    delete entry.save_request_id;
+    delete entry.auditEntry;
+    const audit = req.user.role === "admin" && req.body?.auditEntry ? {
+      ...req.body.auditEntry,
+      changed_by: req.user.id,
+      changed_by_name: req.user.name,
+    } : null;
+    const updated = cloudStorage.saveEntry(entry, audit);
     res.json({ success: true, entry: updated });
   } catch (err) {
     sendError(res, err);
@@ -519,13 +529,16 @@ app.post("/api/lock-cutoff", requireAuth, requireRole("admin"), (_req, res) => {
       );
     };
     let lockedCount = 0;
-    for (const e of entries) {
+    const changes = [];
+    for (const existing of entries) {
+      const e = { ...existing };
+      delete e.save_request_id;
       const shiftDay = String(e.shift_date || "").slice(0, 10);
       if ((shiftDay >= "2026-10-01" && shiftDay <= "2026-10-16") || shiftDay === "2026-10-19" || shiftDay === "2026-10-20" || shiftDay === "2026-10-23") {
         if (e.status === "locked") {
           e.status = "submitted";
           e.locked_at = null;
-          cloudStorage.saveEntry(e);
+          changes.push(e);
         }
         continue;
       }
@@ -533,7 +546,7 @@ app.post("/api/lock-cutoff", requireAuth, requireRole("admin"), (_req, res) => {
         if (e.status === "locked") {
           e.status = "submitted";
           e.locked_at = null;
-          cloudStorage.saveEntry(e);
+          changes.push(e);
         }
         continue;
       }
@@ -551,11 +564,12 @@ app.post("/api/lock-cutoff", requireAuth, requireRole("admin"), (_req, res) => {
         if (entryTime < cutoff) {
           e.status = "locked";
           e.locked_at = new Date().toISOString();
-          cloudStorage.saveEntry(e);
+          changes.push(e);
           lockedCount++;
         }
       }
     }
+    if (changes.length) cloudStorage.saveEntriesBatch(changes);
     res.json({ success: true, lockedCount });
   } catch (err) {
     sendError(res, err);
@@ -573,8 +587,8 @@ app.use((err, _req, res, _next) => {
   res.status(err.status || 400).json({ success: false, error: "Request failed." });
 });
 
-app.listen(PORT, async () => {
-  console.log(`Molding MIS Backend API running on port ${PORT}`);
+const server = app.listen(PORT, process.env.OEE_BIND_HOST, async () => {
+  console.log(`Molding MIS Backend API running on port ${server.address().port}`);
   const dbOk = await testConnection().catch(() => false);
   if (!dbOk) console.warn("[DB] Database check did not connect. JSON store is still in use.");
   if (!process.env.SMTP_PASS || !process.env.SMTP_USER) {

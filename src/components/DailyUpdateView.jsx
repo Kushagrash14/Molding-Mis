@@ -226,13 +226,10 @@ export default function DailyUpdateView({
   shifts = [],
   reasonCodes = [],
   currentUser,
-  onRefresh,
+  onRefresh, startDate, endDate, setStartDate, setEndDate,
 }) {
   const activeReasonCodes = reasonCodes && reasonCodes.length > 0 ? reasonCodes : REASON_CODES;
 
-  // Date range defaults: 18-Oct-2026 to 25-Oct-2026 (matching the user's review sheet)
-  const [startDate, setStartDate] = useState("2026-10-18");
-  const [endDate, setEndDate] = useState("2026-10-25");
   const [activePlantTab, setActivePlantTab] = useState("ALL"); // "ALL" or plant_id
   const [layoutMode, setLayoutMode] = useState("stacked"); // default to "stacked" for direct full view
   const [drillModalData, setDrillModalData] = useState(null);

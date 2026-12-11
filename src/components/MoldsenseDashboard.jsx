@@ -665,6 +665,7 @@ export default function MoldsenseDashboard({
   selectedPlantId = "1040",
   onSelectPlant,
   selectedMonth = "2026-09",
+  activeTab, setActiveTab, setRmRange, historyMonths,
   userRole = "operator",
   currentUser,
 }) {
@@ -674,7 +675,6 @@ export default function MoldsenseDashboard({
   const isViewer = userRole === "analyst" || userRole === "dashboard_viewer" || userRole === "viewer";
   // Yearly MIS + both RM tabs: admin, plant head, and dashboard viewer
   const canSeeRm = isAdmin || isPlantHead || isViewer;
-  const [activeTab, setActiveTab] = useState("Monthly MIS");
   const [showFilters, setShowFilters] = useState(false);
   const [rmViewMode, setRmViewMode] = useState("machine");
   const [rmChrome, setRmChrome] = useState({
@@ -713,6 +713,7 @@ export default function MoldsenseDashboard({
 
   // Entries for the selected month and plant, with metrics computed once per entry
   const monthRows = useMemo(() => {
+    if (currentTab !== "Monthly MIS" && currentTab !== "Daily OEE Matrix") return [];
     return entries
       .filter((e) => {
         if (!e.shift_date || !e.shift_date.startsWith(selectedMonth)) return false;
@@ -724,7 +725,7 @@ export default function MoldsenseDashboard({
         day: parseInt(e.shift_date.split("-")[2], 10),
         m: computeMetrics(e, master, reasonCodes),
       }));
-  }, [entries, selectedMonth, selectedPlantId, master, reasonCodes]);
+  }, [currentTab, entries, selectedMonth, selectedPlantId, master, reasonCodes]);
 
   // Daily plant series; days without any entry stay null so charts skip them
   const dailySeries = useMemo(() => {
@@ -849,6 +850,7 @@ export default function MoldsenseDashboard({
 
   // Year rows for Yearly MIS (same plant filter, all 12 months of selected year)
   const yearRows = useMemo(() => {
+    if (currentTab !== "Yearly MIS") return [];
     return entries
       .filter((e) => {
         if (!e.shift_date || !e.shift_date.startsWith(selectedYear)) return false;
@@ -860,7 +862,7 @@ export default function MoldsenseDashboard({
         month: parseInt(e.shift_date.split("-")[1], 10),
         m: computeMetrics(e, master, reasonCodes),
       }));
-  }, [entries, selectedYear, selectedPlantId, master, reasonCodes]);
+  }, [currentTab, entries, selectedYear, selectedPlantId, master, reasonCodes]);
 
   const monthlySeries = useMemo(() => {
     const byMonth = {};
@@ -982,6 +984,7 @@ export default function MoldsenseDashboard({
 
   // Machine × Day OEE matrix, combining all shifts of a machine on a day
   const { matrixData, plantRow } = useMemo(() => {
+    if (currentTab !== "Daily OEE Matrix") return { matrixData: [], plantRow: null };
     const perMachine = new Map();
     const plantDays = {};
     const plantMonth = emptyAgg();
@@ -999,10 +1002,10 @@ export default function MoldsenseDashboard({
       addToAgg(plantMonth, m);
     });
 
-    const machineOrder = machines.map((mc) => mc.machine_id);
+    const machineOrder = new Map(machines.map((mc, index) => [mc.machine_id, index]));
     const ids = [...perMachine.keys()].sort((a, b) => {
-      const ia = machineOrder.indexOf(a);
-      const ib = machineOrder.indexOf(b);
+      const ia = machineOrder.get(a) ?? -1;
+      const ib = machineOrder.get(b) ?? -1;
       if (ia === -1 && ib === -1) return String(a).localeCompare(String(b));
       if (ia === -1) return 1;
       if (ib === -1) return -1;
@@ -1019,7 +1022,7 @@ export default function MoldsenseDashboard({
       const monthK = oeeFromAgg(rec.month);
       return {
         machineId: id,
-        mc: machineLabel(machines.find((mc) => mc.machine_id === id), id),
+        mc: machineLabel(machines[machineOrder.get(id)], id),
         avg: monthK ? round1(monthK.oee) : null,
         days,
       };
@@ -1036,7 +1039,7 @@ export default function MoldsenseDashboard({
       matrixData: rows,
       plantRow: rows.length > 0 ? { avg: pMonth ? round1(pMonth.oee) : null, days: pDays } : null,
     };
-  }, [monthRows, machines]);
+  }, [currentTab, monthRows, machines]);
 
   return (
     <div className={`mis-dashboard-container${currentTab === "RM Consumption" ? " rm-mode" : ""}`}>
@@ -1295,6 +1298,7 @@ export default function MoldsenseDashboard({
       {canSeeRm && currentTab === "RM Consumption" && (
         <div className="ms-content-area ms-rm-area">
           <MaterialConsumptionView
+            setRmRange={setRmRange} historyMonths={historyMonths}
             embedded
             filtersOpen={showFilters}
             onFiltersOpenChange={setShowFilters}

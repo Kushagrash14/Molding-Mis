@@ -117,7 +117,6 @@ export default function AutoEmailManager({
   // Load config on mount
   useEffect(() => {
     loadConfig();
-    loadLogs();
   }, []);
 
   // Sync inputs when activeRule changes

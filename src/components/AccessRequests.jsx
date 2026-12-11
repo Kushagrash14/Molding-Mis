@@ -1,3 +1,4 @@
+import { ReportPage, useReportPage } from "./ReportPage.jsx";
 import { useMemo, useState } from "react";
 import { datesBetween } from "../lib/accessGrants.js";
 
@@ -131,6 +132,7 @@ export default function AccessRequests({
     }
   }
 
+  const pager = useReportPage(filteredRequests.length);
   return (
     <div className="ar-page">
       {/* Top Header */}
@@ -227,7 +229,8 @@ export default function AccessRequests({
 
       {/* Requests Table */}
       <div className="ct-table-wrap">
-        <table className="ct-table">
+        <ReportPage {...pager} />
+          <table className="ct-table">
           <thead>
             <tr>
               <th className="left">Requester / Type</th>
@@ -255,7 +258,7 @@ export default function AccessRequests({
                 </td>
               </tr>
             )}
-            {filteredRequests.map((r) => {
+            {filteredRequests.slice(pager.start, pager.end).map((r) => {
               const open =
                 r.status === "approved" && r.unlock_until && new Date(r.unlock_until).getTime() > Date.now();
 
